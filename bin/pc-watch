@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""pc-watch - نگهبانِ وضعیتِ کامپیوترها (systemd: pc-watch.timer، هر ۲ دقیقه؛ PC Remote نسخهٔ ۲.۱).
+
+هر بار: برای هر کامپیوترِ ثبت‌شده می‌بیند تونل (و RustDesk) بالاست یا نه و «از کی» را در nodes/NAME.json زیرِ status می‌گذارد:
+  status = {tunnel_up, since (آخرین تغییرِ وضع), last_up (آخرین بار که بالا بود), rd_online, rd_since, checked}
+تا `pc list` / `pc doctor` / کنترلر بتوانند بگویند «از ساعتِ … آفلاین است». فقط وقتی چیزی عوض شده (یا هر ۳۰ دقیقه) می‌نویسد.
+گزارش‌های قدیمی‌تر از ۳۰ روز را هم از logs/ پاک می‌کند. به هیچ کامپیوتری وصل نمی‌شود و هیچ تنظیمی روی آن‌ها عوض نمی‌کند.
+خروجی: یک خط برای هر کامپیوتر (برای تست). کدِ خروج همیشه ۰.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pcrlib as L  # noqa: E402
+
+
+def watch_one(name, tunnel, direct, rd_state):
+    """وضعِ تازهٔ یک کامپیوتر را زیرِ قفل در رکورد می‌گذارد. برمی‌گرداند خلاصهٔ یک‌خطی."""
+    out = {}
+
+    def put(n):
+        """«وضعِ» تونل/RustDesk (و «از کی») را زیرِ قفل در رکورد به‌روز می‌کند."""
+        now = L.now_str()
+        st = n.setdefault("status", {})
+        up = bool(tunnel or direct)
+        changed = st.get("tunnel_up") is None or bool(st.get("tunnel_up")) != up
+        if changed:
+            st["since"] = now
+        st["tunnel_up"] = up
+        if up:
+            st["last_up"] = now
+        if rd_state is not None:
+            if st.get("rd_online") is None or bool(st.get("rd_online")) != bool(rd_state):
+                st["rd_since"] = now
+            st["rd_online"] = bool(rd_state)
+        try:
+            age = time.time() - time.mktime(time.strptime(st.get("checked", "2000-01-01 00:00:00"), "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            age = 1e9
+        out["skip"] = not changed and age < 1800
+        st["checked"] = now if not out["skip"] else st.get("checked", now)
+        out["line"] = "%s %s since %s rd=%s" % (name, "up" if up else "DOWN", st.get("since"), st.get("rd_online"))
+    if not L.node_load(name):
+        return ""
+    # «skip» را بعد از محاسبه می‌دانیم؛ اگر لازم نبود بنویسیم، رکورد دست‌نخورده می‌ماند
+    with L.node_lock():
+        n = L.node_load(name)
+        if n is None:
+            return ""
+        before = repr(n.get("status"))
+        put(n)
+        if out["skip"] and before == repr(n.get("status")):
+            return out["line"]
+        L.node_save(n)
+    return out["line"]
+
+
+def main():
+    """نقطهٔ ورود: همهٔ کامپیوترها را می‌پیماید و status را به‌روز می‌کند."""
+    rows = L.nodes()
+    ids = [(n.get("rd") or {}).get("id") for n in rows]
+    online = L.rd_online(ids) if any(ids) else {}
+    for n in rows:
+        if not n.get("name") or not n.get("port"):
+            continue
+        rid = (n.get("rd") or {}).get("id")
+        line = watch_one(n["name"], L.up(n["port"]), L.direct_up(n, 2) if n.get("direct") else False, online.get(rid) if rid else None)
+        if line:
+            print(line)
+    L.prune_logs(30)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

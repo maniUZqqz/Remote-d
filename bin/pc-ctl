@@ -3,13 +3,17 @@
 
 فرمانِ اجباریِ کاربرِ `pcctl` (از راهِ sudo؛ authorized_keys را pcrlib.sync_ctl_keys می‌سازد). آرگومان‌ها:
 <شناسهٔ کنترلر> <فرمان>. فرمان‌های مجاز (هر چیزِ دیگر رد می‌شود؛ شِل ندارد):
-  list          JSON: {"server": ..., "computers": [...]} با وضعیتِ تونل/مستقیم/RustDesk و شناسه و رمزِ RustDesk ِ هر کامپیوتر
+  list          JSON: {"server": ..., "computers": [...]} با وضعیتِ تونل/مستقیم/RustDesk، سلامت (health: آخرین گزارش و خطا)،
+                «از کی آفلاین» (status) و شناسه و رمزِ RustDesk ِ هر کامپیوتر
   ping          {"ok": true}
+  doctor NAME [--fix]   JSON: {"ok","name","findings":[{code,severity,title,what,cause,todo,detail,remote_fix}],"fixes":[{id,ok,text}]}
+                (تشخیصِ فارسیِ مشکلِ یک کامپیوتر؛ با --fix تعمیرهای امنِ از راهِ دور را هم اجرا می‌کند)
   rustdesk-exe  کلاینتِ RustDesk (آینهٔ سنجاق‌شده) روی stdout
 اتصالِ ssh به خودِ کامپیوترها از راهِ «پرشِ» همین سرور است (direct-tcpip به 127.0.0.1:پورتِ تونل؛ permitopen در کلید) نه با فرمان.
 """
 import json
 import os
+import re
 import sys
 import time
 
@@ -22,6 +26,32 @@ def say(obj):
     print(json.dumps(obj, ensure_ascii=False))
 
 
+def doctor(argv):
+    """`doctor NAME [--fix]`: تشخیصِ مشکلِ یک کامپیوتر (L.diagnose) و، با --fix، اجرای تعمیرهای امنِ از راهِ دور (L.REMOTE_FIXES) که
+    یافته‌ها خواسته‌اند. خروجی JSON. نامِ کامپیوتر فقط حروفِ کوچکِ لاتین/عدد/خط‌تیره."""
+    if len(argv) < 1 or not re.match(r"^[a-z0-9-]{1,40}$", argv[0]) or any(a != "--fix" for a in argv[1:]):
+        say({"ok": False, "message": "usage: doctor NAME [--fix]"})
+        return 1
+    n = L.node_load(argv[0])
+    if not n:
+        say({"ok": False, "message": "unknown computer"})
+        return 1
+    findings = L.diagnose(n)
+    fixes = []
+    if "--fix" in argv[1:]:
+        wanted = []
+        for f in findings:
+            for fid in (f.get("remote_fix"),):
+                if fid and fid not in wanted:
+                    wanted.append(fid)
+        for fid in wanted:
+            ok, text = L.run_remote_fix(n, fid)
+            fixes.append({"id": fid, "ok": ok, "text": text})
+    say({"ok": True, "name": n["name"], "findings": [{k: f.get(k) for k in ("code", "severity", "title", "what", "cause", "todo", "detail", "remote_fix")}
+                                                    for f in findings], "fixes": fixes, "server_time": int(time.time())})
+    return 0
+
+
 def main():
     """نقطهٔ ورود: کنترلرِ شناخته‌شده + فرمانِ فهرستِ سفید."""
     if len(sys.argv) != 3:
@@ -32,12 +62,15 @@ def main():
     if not ctl:
         say({"ok": False, "message": "unknown controller"})
         return 1
+    words = cmd.split()
     if cmd == "ping":
         say({"ok": True, "controller": cid})
     elif cmd == "list":
         ctl["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
         L.write_atomic(os.path.join(L.CTL_DIR, cid + ".json"), json.dumps(ctl, indent=1))
         say({"ok": True, "server": L.server_info(), "computers": L.computers_view(with_secrets=True, probe=True)})
+    elif words and words[0] == "doctor":
+        return doctor(words[1:])
     elif cmd == "rustdesk-exe":
         with open(L.RD_CLIENT_PATH, "rb") as fh:
             while True:

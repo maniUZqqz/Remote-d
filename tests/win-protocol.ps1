@@ -1,3 +1,4 @@
+# تست‌ِ پروتکل: (Persian note) the port is only range-checked (1024-65535): the sandbox uses 228xx, the live server 223xx.
 # Test harness (temporary): loads the FUNCTIONS of the filled setup file (not its main flow) with $Root pointed at a scratch folder
 # and exercises the network protocol with the real Windows ssh.exe against the sandbox server (through the ssh -L forward).
 param([string]$Setup, [string]$Work)
@@ -8,7 +9,8 @@ $env:PCR_ARGS = ''
 $s = [IO.File]::ReadAllText($Setup)
 $i = $s.IndexOf('#<PS1' + '>')
 $body = $s.Substring($i)
-$j = $body.IndexOf('if (-not $DryRun -and -not (Is-Admin)) {')
+$j = $body.IndexOf('if (($DryRun -and (Test-Inject ''PCR-E004''))')          # the main flow (administrator check) starts here: only the functions above are loaded
+if ($j -lt 0) { throw 'the entry point marker of the setup file was not found' }
 Invoke-Expression $body.Substring(0, $j)
 $Root = $Work                                    # scratch instead of ProgramData
 $ok = 0; $bad = 0
@@ -32,7 +34,7 @@ $hostLine = ($hostKey -split ' ')[0..1] -join ' '
 $info = Ask-Server 'enroll' @{ computer = 'WINTEST'; user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
 T 'enroll through the real ssh.exe' ($info.ok -eq $true) ($info | ConvertTo-Json -Compress)
 T 'the invitation key is not left on disk after a request' (-not (Test-Path -LiteralPath (Join-Path $Root 'enroll_key'))) ''
-T 'enroll reply: name, port, admin key, RustDesk key' ($info.name -eq 'wintest' -and $info.port -gt 22800 -and $info.admin_pubkey -like 'ssh-ed25519 *' -and $info.rd.rd_key.Length -gt 20) ($info | ConvertTo-Json -Compress)
+T 'enroll reply: name, port, admin key, RustDesk key' ($info.name -eq 'wintest' -and [int]$info.port -ge 1024 -and [int]$info.port -le 65535 -and $info.admin_pubkey -like 'ssh-ed25519 *' -and $info.rd.rd_key.Length -gt 20) ($info | ConvertTo-Json -Compress)
 Write-Host ('   port ' + $info.port + ', tunnel user ' + $info.tunnel_user + ', RustDesk server ' + $info.rd.rd_host + ':' + $info.rd.rd_port)
 
 # binary files over the SSH channel

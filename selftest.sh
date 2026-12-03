@@ -1,8 +1,9 @@
 #!/bin/bash
-# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
+# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۱). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
 # یک «کامپیوترِ ساختگی» (یک sshd ِ موقت روی 127.0.0.1:2299 با tests/fakeps.sh) و یک «کنترلرِ ساختگی» می‌سازد و می‌آزماید:
 #   وضعیتِ سرورِ RustDesk ← دعوت ← ثبت ← تونل ← pc list/run ← RustDesk (ثبتِ شناسه، آنلاین بودن) ← حالتِ IP ثابت (مستقیم و بازگشت
-#   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
+#   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← «کانالِ کامپیوتر» (گزارشِ سلامت، لاگ، پروب، ping؛ بعد از ابطالِ دعوت هم)
+#   ← تشخیصِ فارسی (pc doctor)، pc-watch، فهرستِ خطاها ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
 # با متغیرهای PCR_* همان کد روی جعبهٔ آزمایش می‌دود (کاربران/پورت‌ها/پوشه‌های دیگر). کدِ خروج ۰ = همه درست.
 # نکتهٔ مهم دربارهٔ «ثبتِ شناسهٔ RustDesk»: hbbs هر شناسه را فقط حدودِ ۳۰ ثانیه «آنلاین» می‌داند (کلاینتِ واقعی هر چند ثانیه دوباره ثبت می‌کند).
 # پس شناسهٔ ساختگی با یک حلقهٔ «نبض» (rd_keepalive) تا پایانِ آزمون زنده نگه داشته می‌شود؛ وگرنه بخشِ ۷ب (نگهبانِ آزمونِ زنده)
@@ -18,6 +19,7 @@ HERE=$(dirname "$(dirname "$PCBIN")")
 RDPROTO=$(dirname "$PCBIN")/rdproto.py
 T=${PCR_TEST_DIR:-/tmp/pct}; rm -rf "$T"; mkdir -p "$T"; chmod 700 "$T"
 PASS=0; FAIL=0; TUN=""; KA=""
+LEFT0=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)       # بقایای قدیمیِ آزمونِ زنده؛ این اجرا نباید چیزی به آن‌ها اضافه کند
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
 has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "(missing «$3»; got: ${2:0:240})";; esac; }
@@ -58,8 +60,13 @@ import sys
 s = open(sys.argv[1], "rb").read().decode("utf-8")
 assert "\r\n" in s, "CRLF"
 for ph in ("@@HOST@@", "@@SSH_PORT@@", "@@KNOWN_HOSTS@@", "@@ENROLL_KEY_B64@@", "@@ZIP_SHA256@@", "@@RD_HOST@@", "@@RD_PORT@@",
-           "@@RD_RELAY@@", "@@RD_KEY@@", "@@RD_EXE@@", "@@RD_SHA256@@", "@@RD_VERSION@@", "@@EXPIRES@@", "@@ENROLL_USER@@", "@@CTL_USER@@"):
+           "@@RD_RELAY@@", "@@RD_KEY@@", "@@RD_EXE@@", "@@RD_SHA256@@", "@@RD_VERSION@@", "@@EXPIRES@@", "@@ENROLL_USER@@", "@@CTL_USER@@",
+           "@@AGENT_VERSION@@", "@@OPENSSH_ZIP_URL@@", "@@COMMON_PS@@", "@@ERRORS_JSON@@"):
     assert ph not in s, "install-time placeholder left: " + ph
+assert "function Report-Error" in s and "PCR-E005" in s, "the shared code and the error catalogue are inside the file"
+lines = s.split("\r\n")
+assert sum(1 for l in lines if l.endswith("@'")) == sum(1 for l in lines if l == "'@"), "every PowerShell here-string is closed"
+assert "\n#<PS1>" in s.replace("\r\n", "\n")
 PYEOF
 }
 check_file "$SETUP"; check_file "$CTLF"
@@ -110,6 +117,58 @@ out=$($PC pcr-selftest run 'anything'); has "pc NAME run" "$out" "fake-ps: anyth
 out=$(PC_VERBOSE=1 $PC pcr-selftest run 'x' 2>&1); has "the route is the tunnel" "$out" "route: tunnel"
 out=$($PC pcr-selftest rdp 2>&1); has "pc NAME rdp: the ssh -L command for RDP through the tunnel" "$out" "3389"
 
+echo "=== 4c. the computer's own channel (its tunnel key, after the install): ping, health report, diagnostics, reachability probe"
+N=(-i "$T/tunnel_key" -p "$SSHP" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/known_hosts" -o ConnectTimeout=15)
+out=$(echo '{}' | ssh "${N[@]}" "$U_ENR@$HOST" ping); has "node channel: ping returns the server time and our address" "$out" '"server_time"'
+out=$(echo '{"name":"pcr-selftest"}' | ssh "${N[@]}" "$U_ENR@$HOST" check); has "node channel: check works without an invitation" "$out" '"ok": true'
+out=$(printf '{"computer":"x","user":"root","tunnel_pubkey":"x","host_key":"x"}' | ssh "${N[@]}" "$U_ENR@$HOST" enroll); has "node channel: it can NOT enrol (unknown request)" "$out" '"ok": false'
+out=$(ssh "${N[@]}" "$U_ENR@$HOST" 'id; cat /etc/shadow' </dev/null); has "node channel: any other command is refused" "$out" '"ok": false'
+BODY='{"version":"2.0.0","ok":false,"windows":"test","checks":{"tunnel":{"ok":false,"code":"PCR-E024","detail":"stale session"},"sshd":{"ok":true,"code":"","detail":"fine"}},"last_error":{"code":"PCR-E024","message":"remote port forwarding failed","step":"agent: tunnel","at":"2026-12-03T08:00:00"},"repairs":["tunnel task started"],"local_ips":["192.168.1.5"],"clock_skew_s":900,"disk_free_mb":1234,"behind_nat":true,"rd_id":"","uptime_h":3}'
+out=$(echo "$BODY" | ssh "${N[@]}" "$U_ENR@$HOST" health); has "health report accepted" "$out" '"ok": true'
+has "health reply: the server saw the tunnel up" "$out" '"tunnel_up": true'
+has "health reply: carries the controller key list and the RustDesk server settings" "$out" '"ctl_pubkeys"'
+out=$($PC list); has "pc list: shows the reported problem and its code" "$out" "PROBLEM PCR-E024"
+out=$($PC doctor pcr-selftest); has "pc doctor: Persian diagnosis of the reported error (PCR-E024)" "$out" "پورتِ تونل هنوز در دستِ نشستِ قدیمی است"
+has "pc doctor: says what to do" "$out" "چه کنید"
+has "pc doctor: the clock problem (PCR-E205)" "$out" "PCR-E205"
+out=$($PC doctor pcr-selftest --json); has "pc doctor --json: findings with codes" "$out" '"code": "PCR-E205"'
+out=$(printf '{"kind":"agent","computer":"PCR-SELFTEST","log":"line-one\\nline-two-tail","diagnostics":{"os":"Windows test"},"last_error":{"code":"PCR-E024","message":"m"}}' | ssh "${N[@]}" "$U_ENR@$HOST" diag); has "diag stored through the computer's channel" "$out" '"stored"'
+out=$($PC doctor pcr-selftest --log); has "pc doctor --log: the log the computer sent" "$out" "line-two-tail"
+out=$(printf '{"kind":"setup","computer":"UNENROLLED-PC","log":"enroll failed here","last_error":{"code":"PCR-E021","message":"expired"}}' | ssh "${O[@]}" "$U_ENR@$HOST" diag); has "diag through the invitation (a computer that never enrolled)" "$out" '"stored"'
+out=$($PC doctor); has "pc doctor (no name): lists the failed install of a computer that never enrolled" "$out" "UNENROLLED-PC"
+python3 - 2301 abcdefgh12345678 <<'PYEOF' &
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(2); s.settimeout(20)
+for _ in range(2):
+    try:
+        c, _a = s.accept(); c.sendall(("SSH-2.0-PCR-PROBE-" + sys.argv[2] + "\r\n").encode()); c.close()
+    except OSError:
+        break
+PYEOF
+PROBE_PID=$!; sleep 1
+out=$(echo '{"port":2301,"nonce":"abcdefgh12345678"}' | ssh "${N[@]}" "$U_ENR@$HOST" probe); has "probe: the server reaches our address and reads our nonce (reachable from outside)" "$out" '"reachable": true'
+out=$(echo '{"port":2301,"nonce":"zzzzzzzz00000000"}' | ssh "${N[@]}" "$U_ENR@$HOST" probe); has "probe: a wrong nonce is not counted as us" "$out" '"reachable": false'
+out=$(echo '{"port":2302,"nonce":"abcdefgh12345678"}' | ssh "${N[@]}" "$U_ENR@$HOST" probe); has "probe: a closed port = not reachable (behind NAT / firewall)" "$out" '"reachable": false'
+kill "$PROBE_PID" 2>/dev/null; wait "$PROBE_PID" 2>/dev/null
+out=$(echo '{"port":0,"nonce":"abc"}' | ssh "${N[@]}" "$U_ENR@$HOST" probe); has "probe: a bad request is refused" "$out" '"ok": false'
+# IP ِ عوض‌شونده: مسیرِ مستقیمِ ثبت‌شده توسطِ خودِ کامپیوتر با IP ِ تازه همراه می‌شود
+python3 - "$PCBIN" <<'PYEOF'
+import os, sys, time
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+def put(n):
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    n["last_ip"] = "10.9.8.7"; n["ip_history"] = [{"ip": "10.9.8.7", "first": now, "last": now}]
+    n["direct"] = {"host": "10.9.8.7", "port": 2299, "set_by": "computer"}
+L.pin_host("10.9.8.7", 2299, L.node_load("pcr-selftest")["host_key"]); L.node_patch("pcr-selftest", put)
+PYEOF
+echo '{"version":"2.0.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health > /dev/null
+out=$($PC list --json); has "changing IP: the computer's own direct route follows its new address" "$out" '"host": "127.0.0.1"'
+has "changing IP: the history keeps both addresses" "$out" '"ip_changes": 2'
+$PC del-direct pcr-selftest > /dev/null
+out=$(python3 "$(dirname "$PCBIN")/pc-watch"); has "pc-watch: records that the computer is up (and since when)" "$out" "pcr-selftest up since"
+out=$($PC list); has "pc list: «since» line" "$out" "since "
+
 echo "=== 4b. a live test BEFORE RustDesk exists on the computer: it must pass but count as INCOMPLETE, and must not use up the one-shot"
 mkdir -p "$T/liveout"       # the watcher's state/marker folder for this test (never the live out/)
 export PCR_LIVE_STANDIN=1 PCR_LIVE_REMOTE_TMP=/tmp PCR_PC=$PCBIN PCR_LIVE_LOG=$T/live.log PCR_LIVE_OUT=$T/liveout PCR_LIVE_TARGET=pcr-selftest
@@ -149,9 +208,15 @@ out=$(PC_VERBOSE=1 $PC pcr-selftest run 'x' 2>&1); has "falls back to the tunnel
 $PC add-direct pcr-selftest 127.0.0.1 2299 >/dev/null
 kill "$TUN"; wait "$TUN" 2>/dev/null; TUN=""; sleep 3
 out=$($PC list); has "tunnel down, direct UP" "$out" "tunnel down"
+out=$($PC doctor pcr-selftest); hasnt "pc doctor: tunnel down but reachable directly => no «offline» finding" "$out" "PCR-E201"
 out=$(PC_VERBOSE=1 $PC pcr-selftest run 'y' 2>&1); has "tunnel down: reachable directly" "$out" "route: direct"
 $PC del-direct pcr-selftest >/dev/null
 out=$($PC pcr-selftest run z 2>&1); has "no tunnel and no direct: a clear message" "$out" "not reachable"
+out=$(python3 "$(dirname "$PCBIN")/pc-watch"); has "pc-watch: records that the computer went offline" "$out" "pcr-selftest DOWN"
+out=$($PC list); has "pc list: OFFLINE since ..." "$out" "OFFLINE"
+out=$($PC doctor pcr-selftest); has "pc doctor: no route but the computer reported a minute ago => the tunnel is the problem (PCR-E202)" "$out" "PCR-E202"
+has "pc doctor: Persian title + what to do" "$out" "کامپیوتر گزارش می‌دهد ولی تونلش پایین است"
+out=$($PC doctor pcr-selftest --json); has "pc doctor --json while offline: the finding with its code" "$out" '"code": "PCR-E202"'
 tunnel_up
 out=$($PC pcr-selftest run back); has "tunnel back" "$out" "fake-ps: back"
 
@@ -163,6 +228,7 @@ CTLID=$(echo "$out" | pj 'd["id"]')
 out=$(printf '{"label":"x","pubkey":"%s"}' "$(cat "$T/ctl_key.pub")" | ssh "${O[@]}" "$U_ENR@$HOST" enroll-ctl); has "a computer invitation cannot enrol a controller" "$out" '"ok": false'
 out=$(printf '{"computer":"evil","user":"root","tunnel_pubkey":"x","host_key":"x"}' | ssh "${OC[@]}" "$U_ENR@$HOST" enroll); has "a controller invitation cannot enrol a computer" "$out" '"ok": false'
 out=$($PC ctl); has "pc ctl lists the controller" "$out" "$CTLID"
+out=$(echo '{"version":"2.0.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health); has "a controller enrolled later reaches the computer by itself: the next health reply carries its key (no manual sync-keys)" "$out" "pc-remote-ctl:$CTLID"
 out=$($PC sync-keys pcr-selftest); has "sync-keys: the controller key reaches the (stand-in) computer" "$out" "controller key(s))"
 has "the stand-in authorizes the controller key" "$(cat "$T/authkeys")" "pc-remote-ctl:$CTLID"
 C=(-i "$T/ctl_key" -p "$SSHP" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/ctlinv_known" -o ConnectTimeout=15)
@@ -170,6 +236,10 @@ out=$(ssh "${C[@]}" "$U_CTL@$HOST" list); has "ctl list: the computer" "$out" '"
 has "ctl list: the RustDesk password (for the owner)" "$out" "$PW"
 has "ctl list: the client pin" "$out" '"rd_client_exe"'
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" ping); has "ctl ping" "$out" '"ok": true'
+out=$(ssh "${C[@]}" "$U_CTL@$HOST" "doctor pcr-selftest"); has "ctl doctor: the Persian diagnosis as JSON (for the controller's Diagnose button)" "$out" '"findings"'
+has "ctl list: health and since-when for the controller" "$(ssh "${C[@]}" "$U_CTL@$HOST" list)" '"health"'
+out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'doctor x; id' 2>&1); has "ctl doctor: injection is refused" "$out" "usage"
+out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'doctor nobody-here' 2>&1); has "ctl doctor: unknown computer" "$out" "unknown computer"
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'id; cat /etc/shadow' 2>&1); has "ctl: other commands are refused" "$out" "command not allowed"
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'list; id' 2>&1); has "ctl: command injection is refused" "$out" "command not allowed"
 # «پرش»: گزینه‌های خطِ فرمان فقط برای مقصد اند نه برای هاپِ اول؛ پس مثلِ خودِ کنترلر یک ssh_config می‌نویسیم و با -F می‌رویم
@@ -221,7 +291,8 @@ out=$(ssh "${C[@]}" -o ExitOnForwardFailure=yes -N -R 127.0.0.1:24999:127.0.0.1:
 
 echo "=== 7b. the live test (bin/live-test.sh) and its watcher, against the stand-in (now with RustDesk registered)"
 export PCR_LIVE_MIN_GAP=0
-out=$(python3 "$RDPROTO" online "$RDH:$RDP" "$RID"); has "the keep-alive holds the synthetic RustDesk ID online (a real client re-registers every few seconds)" "$out" "$RID online"
+for _ in $(seq 1 20); do out=$(python3 "$RDPROTO" online "$RDH:$RDP" "$RID"); case "$out" in *"$RID online"*) break;; esac; sleep 3; done
+has "the keep-alive holds the synthetic RustDesk ID online (a real client re-registers every few seconds)" "$out" "$RID online"
 out=$(bash "$HERE/bin/live-test.sh" pcr-selftest 2>&1); lrc=$?
 has "live-test.sh: every step passes on the stand-in" "$out" "0 failed"
 [ "$lrc" = 0 ] && ok "live-test.sh exit code 0 (complete: RustDesk was tested too)" || bad "live-test.sh exit code" "($lrc)"
@@ -244,6 +315,27 @@ kill "$(cat "$T/sshd.pid")"; sleep 1
 ssh-keygen -q -t ed25519 -N "" -f "$T/hostkey2"; sed -i "s#HostKey $T/hostkey\$#HostKey $T/hostkey2#" "$T/sshd_config"; /usr/sbin/sshd -f "$T/sshd_config"; sleep 1
 out=$($PC pcr-selftest run x 2>&1); has "pinned host key: a different key is refused" "$out" "HOST IDENTIFICATION"
 
+echo "=== 8b. after the invitation is revoked the computer's own channel still works; the error catalogue"
+$PC revoke "$IID" > /dev/null
+out=$(echo '{}' | ssh "${O[@]}" "$U_ENR@$HOST" ping 2>&1); has "the revoked invitation no longer works (its key is gone from the server)" "$out" "Permission denied"
+out=$(echo '{}' | ssh "${N[@]}" "$U_ENR@$HOST" ping); has "...but the computer's own channel (its tunnel key) still does: health/diag/ping keep working for as long as it is enrolled" "$out" '"server_time"'
+out=$($PC errors); has "pc errors: the catalogue lists the codes" "$out" "PCR-E005"
+$PC errors --md > "$T/errors.md"; cmp -s "$T/errors.md" "$HERE/docs/ERRORS-fa.md" && ok "docs/ERRORS-fa.md is exactly what pc errors --md prints (generated from windows/errors.json)" || bad "docs/ERRORS-fa.md is out of date" "(run: pc errors --md > docs/ERRORS-fa.md)"
+python3 - "$HERE/windows/errors.json" <<'PYEOF' && ok "errors.json: every code has Persian what/cause/todo, codes are unique, patterns compile" || bad "errors.json" ""
+import json, re, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))["errors"]
+codes = [e["code"] for e in d]
+assert len(codes) == len(set(codes))
+for e in d:
+    assert re.match(r"^PCR-E[0-9]{3}$", e["code"]), e["code"]
+    for k in ("title", "what", "cause", "todo"):
+        assert re.search("[\u0600-\u06FF]", e[k]), (e["code"], k)
+    for p in e["patterns"]:
+        re.compile(p)
+    if e["fix"] and e["fix"] != "retry":
+        assert e["fix_label"], e["code"]
+PYEOF
+
 echo "=== 9. clean-up"
 kill "$KA" 2>/dev/null; KA=""
 $PC ctl-remove "$CTLID" --no-push | head -1
@@ -251,7 +343,10 @@ $PC remove pcr-selftest
 sleep 3
 if kill -0 "$TUN" 2>/dev/null; then bad "pc remove closes the removed computer's tunnel" "(its ssh client is still running)"; else ok "pc remove closes the removed computer's tunnel"; fi
 kill "$TUN" 2>/dev/null; TUN=""
-$PC revoke "$IID" >/dev/null; $PC revoke "$CID" >/dev/null
+$PC revoke "$CID" >/dev/null
+rm -f "$(dirname "$PCBIN")"/../logs/_enroll/diag-unenrolled-pc-*.json 2>/dev/null          # فقط فایل‌های همین آزمون (نصب‌های ناقامِ واقعی می‌مانند)
 out=$($PC); hasnt "no leftovers in pc list" "$out" "pcr-selftest"
+LEFT1=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)
+[ "$LEFT1" -le "$LEFT0" ] && ok "no /tmp/pcr-live-test-*.bin file was left behind by the live test" || bad "the live test left temporary files in /tmp" "($LEFT0 before, $LEFT1 after)"
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -1,7 +1,8 @@
 #!/bin/bash
+# PC Remote - نگهبانِ مخزنِ عمومی: جلوی ورودِ کلید، فایلِ دعوت، باینری، حالتِ زنده و هر عبارتِ شخصی (ورودِ ویندوز، نامِ کامپیوتر) به گیت را می‌گیرد.
 # PC Remote: refuses to let secrets into this PUBLIC repository. Used as the git pre-commit hook (install.sh sets it up);
 # also runnable by hand:  bin/check-public.sh   (checks everything that is tracked or staged).
-# Forbidden: the live state (invites/, nodes/, ctl/, out/, invites.json, pcr.local.env), filled-in setup/controller files, any private key
+# Forbidden: the live state (invites/, nodes/, ctl/, logs/, out/, invites.json, pcr.local.env), filled-in setup/controller files, any private key
 # (also the RustDesk server key id_ed25519 and its database), downloaded binaries (*.exe, *.zip, rustdesk-server/), and a filled-in
 # invitation key inside the templates (the templates only hold the placeholder).
 # Personal identifiers: if the (untracked, git-ignored) file check-public.deny exists next to this repo's files - one literal term per line,
@@ -15,7 +16,7 @@ bad=0
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   case "$f" in
-    invites/*|nodes/*|out/*|ctl/*|rustdesk-server/*|invites.json|pcr.local.env|*.zip|*.exe|*_key|*_key.pub|id_ed25519|id_ed25519.pub|*.sqlite3|*.sqlite3-*|*.pem|PC-Remote-Setup-*.bat|*/PC-Remote-Setup-*.bat|PC-Remote-Controller-*.bat|*/PC-Remote-Controller-*.bat)
+    invites/*|nodes/*|out/*|ctl/*|logs/*|rustdesk-server/*|invites.json|pcr.local.env|*.zip|*.exe|*_key|*_key.pub|id_ed25519|id_ed25519.pub|*.sqlite3|*.sqlite3-*|*.pem|PC-Remote-Setup-*.bat|*/PC-Remote-Setup-*.bat|PC-Remote-Controller-*.bat|*/PC-Remote-Controller-*.bat)
       echo "check-public: NOT ALLOWED in the repository: $f"; bad=1; continue ;;
   esac
   blob=$(git show ":$f" 2>/dev/null) || continue

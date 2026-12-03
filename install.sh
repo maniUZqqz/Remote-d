@@ -78,6 +78,8 @@ Match User $U_TUN
     PermitUserRC no
     PermitTTY no
     GatewayPorts no
+    ClientAliveInterval 30
+    ClientAliveCountMax 3
     ForceCommand /bin/false
 Match User $U_ENR
     PasswordAuthentication no
@@ -147,11 +149,12 @@ if [ "$SANDBOX" != 1 ] && command -v ufw >/dev/null 2>&1 && ufw status | grep -q
   echo "ufw: $((RD_PORT-1)):$RD_RELAY/tcp and $RD_PORT/udp allowed"
 fi
 
-# ---- the two-machine live test: a timer looks every 2 minutes whether the target computer is online and runs it once
+# ---- the two-machine live test: a timer looks every 2 minutes whether the target computer is online and runs it once;
+#      pc-watch: another timer records since when each computer is online/offline (pc list / pc doctor / the controller show it)
 if [ "$SANDBOX" != 1 ]; then
-  for u in pc-live-test.service pc-live-test.timer; do sed -e "s#@@BASE@@#$B#g" "$B/systemd/$u" > "$UNIT_DIR/$u"; done
+  for u in pc-live-test.service pc-live-test.timer pc-watch.service pc-watch.timer; do sed -e "s#@@BASE@@#$B#g" "$B/systemd/$u" > "$UNIT_DIR/$u"; done
   systemctl daemon-reload
-  systemctl enable --now pc-live-test.timer >/dev/null 2>&1 || true
+  systemctl enable --now pc-live-test.timer pc-watch.timer >/dev/null 2>&1 || true
 fi
 
 # the repository is public: a pre-commit hook keeps keys and invitation files out of it
@@ -163,7 +166,7 @@ fi
 
 chown -R root:root "$B"
 chmod 755 "$B" "$B/bin" "$B/windows"
-chmod 755 "$B/bin/pc" "$B/bin/pc-enroll" "$B/bin/pc-ctl" "$B/bin/check-public.sh" "$B/bin/rdproto.py" "$B/bin/live-test.sh" "$B/bin/live-test-watch.sh" 2>/dev/null || true
-install -d -m 700 "$B/nodes" "$B/invites" "$B/out" "$B/ctl"
+chmod 755 "$B/bin/pc" "$B/bin/pc-enroll" "$B/bin/pc-ctl" "$B/bin/pc-watch" "$B/bin/check-public.sh" "$B/bin/rdproto.py" "$B/bin/live-test.sh" "$B/bin/live-test-watch.sh" 2>/dev/null || true
+install -d -m 700 "$B/nodes" "$B/invites" "$B/out" "$B/ctl" "$B/logs"
 [ "$SANDBOX" = 1 ] || ln -sf "$B/bin/pc" /usr/local/bin/pc
 echo "PC Remote ready: pc invite  (a setup file for the computers),  pc invite-ctl  (the controller for the owner's PC)"

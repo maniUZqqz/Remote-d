@@ -1,0 +1,11 @@
+# PC Remote - هر ۲ دقیقه وضعِ تونل و RustDesk ِ کامپیوترها را می‌سنجد و «از کی آفلاین» را ثبت می‌کند.
+[Unit]
+Description=PC Remote - watch the computers' online state
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

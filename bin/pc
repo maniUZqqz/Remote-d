@@ -18,6 +18,9 @@
     pc sync-keys [NAME]          کلیدِ کنترلرها را روی کامپیوترهای آنلاین مجاز می‌کند
     pc ctl                       کنترلرهای ثبت‌شده؛    pc ctl-remove ID  حذفِ یک کنترلر
     pc rd                        وضعیتِ سرورِ RustDesk (سرویس‌ها، پورت‌ها، کلید، ثبت/آنلاین، رلی)
+    pc doctor [NAME] [--fix] [--log] [--json]   تشخیصِ فارسیِ مشکل: چه شده، علت، چه باید کرد؛ --fix تعمیرِ امنِ از راهِ دور؛
+                                 --log آخرین لاگِ فرستاده‌شدهٔ خودِ کامپیوتر؛ بدونِ NAME: همهٔ کامپیوترها + نصب‌های ناقام
+    pc errors [--md]             فهرستِ کدهای خطا (کد ⇒ معنی ⇒ چه کنید)؛ --md خروجیِ Markdown (docs/ERRORS-fa.md)
     pc remove NAME               فراموش کردنِ یک کامپیوتر (کلیدِ تونلش از کار می‌افتد)
 
 هر کامپیوتر یک بار PC-Remote-Setup.bat را اجرا می‌کند: یک تونلِ SSH معکوس به این سرور (کاربر pcremote، فقط پورتِ خودش
@@ -27,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -80,6 +84,12 @@ def cmd_list(args):
         line = "%-22s port %-6s %-12s user %-12s %s  (Windows: %s)" % (
             r["name"], r["port"], "tunnel UP" if r["tunnel"] else "tunnel down", r["user"], r["enrolled_at"], r["windows"][:40])
         print(line)
+        node_rec = L.node_load(r["name"]) or {}
+        print("    health: %s" % L.health_text(node_rec))
+        st = r.get("status") or {}
+        if st.get("since"):
+            print("    since %s: %s%s" % (st["since"], "online" if st.get("tunnel_up") else "OFFLINE",
+                                           "" if st.get("tunnel_up") else "  (last seen %s, last address %s)" % (r.get("last_seen") or "-", r.get("last_ip") or "-")))
         if r["direct"]:
             print("    fixed-IP ssh: %s:%s %s" % (r["direct"]["host"], r["direct"]["port"], "UP" if r["direct"]["up"] else "not reachable"))
         if r["rd"]:
@@ -121,7 +131,12 @@ def make_invite(hours, kind):
         enroll_b64 = base64.b64encode(fh.read()).decode()
     with open(L.CTL_TEMPLATE if kind == "ctl" else L.TEMPLATE, encoding="utf-8") as fh:
         t = fh.read()
+    with open(L.COMMON_PS, encoding="utf-8") as fh:                       # کدِ مشترکِ هر دو قالب (خطاها، لاگ، تلاشِ دوباره، پنجرهٔ فارسی)
+        t = t.replace("@@COMMON_PS@@", fh.read())
+    with open(L.ERRORS_JSON, encoding="utf-8") as fh:                     # فهرستِ خطاهای فارسی داخلِ خودِ فایل است (آفلاین هم کار کند)
+        t = t.replace("@@ERRORS_JSON@@", json.dumps(json.load(fh), ensure_ascii=False, separators=(",", ":")))
     subs = {"@@HOST@@": L.PUBLIC_HOST, "@@SSH_PORT@@": str(L.SSH_PORT), "@@KNOWN_HOSTS@@": known_hosts_line(),
+            "@@AGENT_VERSION@@": L.AGENT_VERSION, "@@OPENSSH_ZIP_URL@@": L.OPENSSH_ZIP_URL,
             "@@ENROLL_KEY_B64@@": enroll_b64, "@@ZIP_SHA256@@": L.ZIP_SHA256, "@@RD_HOST@@": L.RD_HOST,
             "@@RD_PORT@@": str(L.RD_PORT), "@@RD_RELAY@@": str(L.RD_RELAY_PORT), "@@RD_KEY@@": L.rd_key(),
             "@@RD_EXE@@": L.RD_CLIENT_EXE, "@@RD_SHA256@@": L.RD_CLIENT_SHA256, "@@RD_VERSION@@": L.RD_CLIENT_VERSION,
@@ -173,9 +188,12 @@ def cmd_remove(name):
     marker = " pc:%s" % n["name"]
     L.write_lines(L.TUNNEL_KEYS, [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)], owner=L.TUNNEL_USER)
     L.unpin_host("127.0.0.1", n["port"])
+    L.drop_node_key(n["name"])                                          # «کانالِ کامپیوتر» هم برود (دیگر گزارش نمی‌پذیرد)
     if n.get("direct"):
         L.unpin_host(n["direct"]["host"], n["direct"]["port"])
-    os.remove(os.path.join(L.NODES, n["name"] + ".json"))
+    with L.node_lock():
+        os.remove(os.path.join(L.NODES, n["name"] + ".json"))
+    shutil.rmtree(os.path.join(L.LOGS, n["name"]), ignore_errors=True)
     L.sync_ctl_keys()                                                   # پورتِ حذف‌شده از permitopen ِ کنترلرها برود
     kill_tunnel(n["port"])                                              # فقط تونلِ زندهٔ همین کامپیوتر را بنداز (نه تونلِ بقیه)
     print("removed %s" % n["name"])
@@ -349,6 +367,122 @@ def cmd_upgrade(n, hours):
     return 0 if ok else 1
 
 
+# ---------------------------------------------------------------- عیب‌یابی / فهرستِ خطاها -------------------------------------------
+SEV_FA = {"error": "خطا", "warn": "هشدار", "info": "اطلاع"}
+
+
+def print_findings(findings):
+    """یافته‌های diagnose را به فارسی چاپ می‌کند: کد، عنوان، چه شد، علت، چه کنید، جزئیاتِ همین مورد، و تعمیرِ از راهِ دور."""
+    for f in findings:
+        print("[%s] %s: %s" % (f["code"], SEV_FA.get(f.get("severity"), "؟"), f.get("title", "")))
+        for key, label in (("what", "چه شد"), ("cause", "علتِ احتمالی"), ("todo", "چه کنید")):
+            if f.get(key):
+                print("    %s: %s" % (label, f[key]))
+        if f.get("install_text"):
+            print("    چه نصب شود: %s %s" % (f["install_text"], f.get("install_url") or ""))
+        if f.get("detail"):
+            print("    جزئیاتِ همین مورد: %s" % f["detail"])
+        if f.get("remote_fix"):
+            print("    تعمیرِ از راهِ دور: pc doctor NAME --fix   (%s)" % f["remote_fix"])
+
+
+def doctor_one(n, fix, want_log, as_json):
+    """`pc doctor NAME`: تشخیص (+ تعمیرِ امنِ از راهِ دور با --fix، + لاگِ خودِ کامپیوتر با --log). برمی‌گرداند کدِ خروج (۰ = سالم)."""
+    findings = L.diagnose(n)
+    fixes = []
+    if fix:
+        wanted = []
+        for f in findings:
+            if f.get("remote_fix") and f["remote_fix"] not in wanted:
+                wanted.append(f["remote_fix"])
+        for fid in wanted:
+            ok, text = L.run_remote_fix(n, fid)
+            fixes.append({"id": fid, "ok": ok, "text": text})
+    if as_json:
+        print(json.dumps({"name": n["name"], "findings": findings, "fixes": fixes}, ensure_ascii=False, indent=1))
+        return 1 if any(f.get("severity") == "error" for f in findings) else 0
+    routes = L.routes(n)
+    st = n.get("status") or {}
+    print("== کامپیوتر %s  (%s)" % (n["name"], "آنلاین: " + routes[0][0] if routes else "آفلاین"))
+    print("   سلامتِ گزارش‌شده: %s" % L.health_text(n))
+    if st.get("since"):
+        print("   از %s: %s" % (st["since"], "آنلاین" if st.get("tunnel_up") else "آفلاین"))
+    if not findings:
+        print("   ✔ هیچ مشکلی دیده نشد.")
+    print_findings(findings)
+    for fx in fixes:
+        print("   تعمیر %s: %s  —  %s" % (fx["id"], "انجام شد" if fx["ok"] else "نشد", fx["text"]))
+    if want_log:
+        rep = L.last_report(n["name"], "diag")
+        if not rep:
+            print("   (هنوز لاگی از این کامپیوتر نرسیده)")
+        else:
+            print("   --- آخرین لاگ/عیب‌یابیِ فرستاده‌شده (%s، %s) ---" % (rep.get("at"), rep.get("kind")))
+            for k, v in sorted((rep.get("diagnostics") or {}).items()):
+                print("   %-22s %s" % (k, json.dumps(v, ensure_ascii=False)[:160]))
+            print("   --- ته‌ِ لاگ ---")
+            for ln in (rep.get("log") or "").splitlines()[-60:]:
+                print("   " + ln)
+    return 1 if any(f.get("severity") == "error" for f in findings) else 0
+
+
+def cmd_doctor(args):
+    """`pc doctor [NAME] [--fix] [--log] [--json]`. بدونِ NAME: خلاصهٔ همهٔ کامپیوترها و نصب‌های ناقامی که فقط لاگشان رسیده."""
+    flags = {a for a in args if a.startswith("--")}
+    names = [a for a in args if not a.startswith("--")]
+    if names:
+        return doctor_one(node(names[0]), "--fix" in flags, "--log" in flags, "--json" in flags)
+    rc = 0
+    rows = L.nodes()
+    if not rows:
+        print("هنوز کامپیوتری ثبت نشده؛ فایلِ راه‌اندازی بسازید:  pc invite")
+    for n in rows:
+        fs = L.diagnose(n)
+        top = fs[0] if fs else None
+        print("%-22s %s" % (n["name"], "✔ سالم" if not top else "[%s] %s" % (top["code"], top["title"])))
+        rc |= 1 if any(f.get("severity") == "error" for f in fs) else 0
+    d = os.path.join(L.LOGS, "_enroll")
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith("-last.json"):
+            rep = L.read_json(os.path.join(d, f), {})
+            le = rep.get("last_error") or {}
+            print("نصبِ ثبت‌نشده  %-18s %s  %s %s" % (rep.get("computer", "?"), rep.get("at", ""), le.get("code", "—"), (le.get("message") or "")[:80]))
+    return rc
+
+
+def cmd_errors(args):
+    """`pc errors [--md]`: فهرستِ کدهای خطا. --md جدولِ کاملِ Markdown (همان که در docs/ERRORS-fa.md هست) را می‌دهد."""
+    cat = sorted(L.catalog().values(), key=lambda e: e["code"])
+    if "--md" not in args:
+        for e in cat:
+            print("%s  %-6s %-10s %s" % (e["code"], e.get("severity", ""), e.get("area", ""), e.get("title", "")))
+        return 0
+    titles = {"setup": "کامپیوتر (PC-Remote-Setup و عاملِ تعمیرِ خودکار)", "controller": "کنترلر (PC-Remote-Controller)",
+              "server": "تشخیصِ سرور (pc doctor)"}
+    print("# فهرستِ خطاهای PC Remote (کد ⇒ معنی ⇒ چه کنید)\n")
+    print("این فایل را `pc errors --md` از `windows/errors.json` می‌سازد (تنها منبع)؛ دستی ویرایشش نکنید. هر خطا هم در پنجرهٔ فارسیِ برنامه می‌آید "
+          "و هم با `pc doctor NAME` روی سرور. «درستش کن» = تعمیری که خودِ برنامه با یک کلیک انجام می‌دهد (✔ خودکار = بی‌پرسش هم اجرا می‌شود).\n")
+    for area in ("setup", "controller", "server"):
+        print("## %s\n" % titles[area])
+        print("| کد | شدت | چه شد | علتِ احتمالی | چه کنید | چه نصب شود / درستش کن |")
+        print("|---|---|---|---|---|---|")
+        for e in cat:
+            if e.get("area") != area:
+                continue
+            extra = []
+            if e.get("install_text"):
+                extra.append("نصب: %s%s" % (e["install_text"], (" (%s)" % e["install_url"]) if e.get("install_url") else ""))
+            if e.get("fix"):
+                extra.append("«%s»%s" % (e.get("fix_label") or "درستش کن", " ✔ خودکار" if e.get("auto") else ""))
+            if e.get("remote_fix"):
+                extra.append("از راهِ دور: pc doctor NAME --fix")
+            cell = lambda t: (t or "").replace("|", "\\|").replace("\n", " ")
+            print("| `%s` | %s | **%s** — %s | %s | %s | %s |" % (e["code"], SEV_FA.get(e.get("severity"), ""), cell(e.get("title")),
+                  cell(e.get("what")), cell(e.get("cause")), cell(e.get("todo")), cell("؛ ".join(extra))))
+        print()
+    return 0
+
+
 # ---------------------------------------------------------------- سرورِ RustDesk ---------------------------------------------
 def cmd_rd():
     """وضعیتِ سرورِ RustDesk: سرویس‌ها، کلید، پورت‌ها/ثبت/آنلاین/رلی (rdproto.doctor)، تعدادِ دستگاه‌های ثبت‌شده."""
@@ -396,6 +530,10 @@ def main(argv):
         return cmd_ctl_remove(argv[1], push="--no-push" not in argv[2:])
     if a0 == "rd":
         return cmd_rd()
+    if a0 == "doctor":
+        return cmd_doctor(argv[1:])
+    if a0 == "errors":
+        return cmd_errors(argv[1:])
     n = node(a0)
     rest = argv[1:]
     if rest and rest[0] == "gui":

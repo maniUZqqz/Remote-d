@@ -1,0 +1,9 @@
+# PC Remote - نگهبانِ وضعیتِ کامپیوترها (یک اجرا؛ pc-watch.timer هر ۲ دقیقه آن را می‌زند). قالب؛ install.sh پرش می‌کند.
+[Unit]
+Description=PC Remote - record since when each computer is online/offline
+
+[Service]
+Type=oneshot
+ExecStart=@@BASE@@/bin/pc-watch
+TimeoutStartSec=120
+Nice=10

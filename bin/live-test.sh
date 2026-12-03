@@ -35,7 +35,7 @@ LOG=${PCR_LIVE_LOG:-$OUTDIR/live-test.log}
 mkdir -p "$(dirname "$LOG")" && chmod 700 "$(dirname "$LOG")" 2>/dev/null
 exec > >(tee -a "$LOG") 2>&1
 T=$(mktemp -d /tmp/pcr-live.XXXXXX); chmod 700 "$T"
-PASS=0; FAIL=0; SKIP=0; CID=""
+PASS=0; FAIL=0; SKIP=0; CID=""; RF=""
 ok()   { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
 skip() { echo "SKIP  $1  $2"; SKIP=$((SKIP+1)); }
@@ -56,6 +56,7 @@ L.sync_ctl_keys()
 PYEOF
     $PC sync-keys "$NAME" >/dev/null 2>&1          # کلیدِ موقت از administrators_authorized_keys ِ کامپیوتر برود
   fi
+  [ "$STANDIN" = 1 ] && [ -n "$RF" ] && rm -f "$RF"      # کامپیوترِ ساختگی: «مسیرِ راه‌دور» یک مسیرِ محلی است و Remove-Item ِ ساختگی چیزی پاک نمی‌کند (۲۸ فایلِ /tmp/pcr-live-test-*.bin)
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -89,6 +90,7 @@ out=$($PC "$NAME" put "$T/blob.bin" "$RF" 2>&1); [ -z "$out" ] || echo "   (put 
 $PC "$NAME" get "$RF" "$T/back.bin" >/dev/null 2>&1
 [ -f "$T/back.bin" ] && [ "$(sha256sum "$T/back.bin" | cut -d' ' -f1)" = "$SUM" ] && ok "put then get: the same 200000 bytes" || bad "put then get" "(files differ or get failed)"
 $PC "$NAME" run "Remove-Item -LiteralPath '$RF' -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1
+[ "$STANDIN" = 1 ] && rm -f "$RF"
 
 echo "=== 4. the controller key (a temporary controller; jump through the server)"
 ssh-keygen -q -t ed25519 -N "" -f "$T/ctl_key" >/dev/null

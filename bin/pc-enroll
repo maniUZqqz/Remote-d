@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
-"""PC Remote - آنچه «فایلِ راه‌اندازی» (کامپیوتر) و «فایلِ کنترلر» (رایانهٔ مالک) می‌توانند از این سرور بخواهند (نسخهٔ ۲).
+"""PC Remote - آنچه «فایلِ راه‌اندازی» و «خودِ کامپیوتر بعد از نصب» و «فایلِ کنترلر» می‌توانند از این سرور بخواهند (نسخهٔ ۲.۱).
 
-این فرمانِ اجباریِ کاربرِ `pcenroll` است (از راهِ sudo؛ install.sh): کلیدِ دعوتِ داخلِ فایل جز این هیچ کارِ دیگری نمی‌تواند.
-آرگومان‌ها: <شناسهٔ دعوت> <درخواست> [<IPِ مبدأ>]. دعوت دو نوع است (invites.json، فیلدِ kind؛ نبودنش = pc):
-  kind=pc  (فایلِ راه‌اندازیِ کامپیوتر):
-    enroll        stdin {"computer","user","tunnel_pubkey","host_key","windows"} -> {"name","port",...,"admin_pubkey","ctl_pubkeys","rd"}
-    check         stdin {"name"} -> آیا مدیر از راهِ تونلِ آن کامپیوتر می‌تواند وارد شود؟ {"ok","message"}
-    openssh-zip   بستهٔ OpenSSH ِ ویندوز (برای ویندوزی که خودش نمی‌تواند ویژگی را اضافه کند)
-    rustdesk-exe  کلاینتِ RustDesk (آینهٔ نسخهٔ سنجاق‌شده؛ SHA-256 در فایلِ راه‌اندازی است)
-    gui           stdin {"name","host_key","rd_id","rd_password","rd_version"} -> ثبتِ شناسه/رمزِ RustDesk؛ {"ok","online"}
-    direct        stdin {"name","host_key","ssh_port","rd_port"} -> ثبتِ «حالتِ IP ثابت» (۰ = خاموش)؛ {"ok","host",...}
-  kind=ctl (فایلِ کنترلرِ رایانهٔ مالک):
-    enroll-ctl    stdin {"label","pubkey"} -> کلیدِ عمومیِ کنترلر در کاربرِ pcctl ثبت می‌شود؛ {"ok","id","server"}
-«کامپیوترِ ثبت‌شده را فقط خودش (همان کلیدِ میزبان) می‌تواند دوباره ثبت کند»: gui/direct هم کلیدِ میزبان را می‌خواهند.
+این فرمانِ اجباریِ کاربرِ `pcenroll` است (از راهِ sudo؛ install.sh): هر کلیدِ pcenroll جز این هیچ کارِ دیگری نمی‌تواند.
+آرگومان‌ها: <هویت> <درخواست> [<IPِ مبدأ>]. هویت یکی از این‌هاست:
+  شناسهٔ دعوت (invites.json؛ فیلدِ kind = pc | ctl):
+    kind=pc  (فایلِ راه‌اندازیِ کامپیوتر، تا پایانِ مهلتِ دعوت):
+      enroll        stdin {"computer","user","tunnel_pubkey","host_key","windows"} -> {"name","port",...,"admin_pubkey","ctl_pubkeys","rd"}
+      check         stdin {"name"} -> آیا مدیر از راهِ تونلِ آن کامپیوتر می‌تواند وارد شود؟ {"ok","message"}
+      openssh-zip   بستهٔ OpenSSH ِ ویندوز؛   rustdesk-exe  کلاینتِ RustDesk (آینهٔ سنجاق‌شده)
+      gui           stdin {"name","host_key","rd_id","rd_password","rd_version"} -> ثبتِ شناسه/رمزِ RustDesk؛ {"ok","online"}
+      direct        stdin {"name","host_key","ssh_port","rd_port"} -> ثبتِ «حالتِ IP ثابت» (۰ = خاموش)؛ {"ok","host",...}
+      probe         stdin {"port","nonce"} -> سرور از بیرون به IP ِ مبدأ و آن پورت وصل می‌شود؛ {"ok","reachable","ip"}
+      ping          -> {"ok","server_time","client_ip"} (دعوت معتبر است؟ سرور می‌رسد؟ ساعت؟ IP ِ عمومی؟)
+      diag          stdin {"computer","log","diagnostics","last_error"} -> لاگ و عیب‌یابی در logs/_enroll ذخیره می‌شود
+    kind=ctl (فایلِ کنترلرِ رایانهٔ مالک):
+      enroll-ctl    stdin {"label","pubkey"} -> کلیدِ عمومیِ کنترلر در کاربرِ pcctl ثبت می‌شود؛ {"ok","id","server"}
+  «node:NAME» = «کانالِ کامپیوتر» (کلیدِ تونلِ خودِ کامپیوتر؛ pcrlib.set_node_key؛ بعد از پایانِ مهلتِ دعوت هم کار می‌کند):
+      health        stdin گزارشِ سلامتِ عامل ← {"ok","server_time","tunnel_up","rd_online","ctl_pubkeys","client_ip","direct"}
+                    (کلیدهای کنترلر همین‌جا به کامپیوترهای آفلاین می‌رسد؛ IP ِ عوض‌شونده در حالتِ مستقیم خودکار به‌روز می‌شود)
+      diag / probe / gui / direct / check / openssh-zip / rustdesk-exe  مثلِ بالا (بی‌نیاز از host_key؛ هویت = کلید)
+«کامپیوترِ ثبت‌شده را فقط خودش (همان کلیدِ میزبان) می‌تواند دوباره ثبت کند»: روی کانالِ دعوت gui/direct هم کلیدِ میزبان را می‌خواهند.
 هیچ‌چیزِ NMarketing را لمس نمی‌کند.
 """
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -26,6 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import pcrlib as L  # noqa: E402
 
 IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
+CODE_RE = re.compile(r"^PCR-E[0-9]{3}$")
+CH = {"node": None}                                    # کانالِ این اجرا: {"node": نامِ کامپیوتر} اگر «node:NAME» بود
 
 
 def fail(msg, code=1):
@@ -34,9 +44,9 @@ def fail(msg, code=1):
     sys.exit(code)
 
 
-def stdin_json():
-    """بدنهٔ JSON را از stdin می‌خواند (حداکثر ۱۶ کیلوبایت؛ BOM ِ ویندوز را می‌اندازد)."""
-    raw = sys.stdin.buffer.read(16384).decode("utf-8", "replace").strip().lstrip("﻿")
+def stdin_json(limit=16384):
+    """بدنهٔ JSON را از stdin می‌خواند (حداکثر limit بایت؛ BOM ِ ویندوز را می‌اندازد)."""
+    raw = sys.stdin.buffer.read(limit).decode("utf-8", "replace").strip().lstrip("﻿")
     try:
         d = json.loads(raw)
     except ValueError:
@@ -61,14 +71,23 @@ def stream_file(path):
 
 
 def touch(node, client_ip):
-    """زمانِ آخرین تماس و IPِ عمومیِ کامپیوتر (آنچه سرور دیده) را در رکورد می‌گذارد (ذخیره نمی‌کند؛ صدا زننده ذخیره می‌کند)."""
+    """زمانِ آخرین تماس و IPِ عمومیِ کامپیوتر (آنچه سرور دیده) را در رکورد می‌گذارد؛ ذخیره نمی‌کند (صدا زننده زیرِ قفل ذخیره می‌کند).
+    برمی‌گرداند True اگر IP ِ عمومی نسبت به قبل عوض شده باشد."""
     node["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
     if client_ip and IP_RE.match(client_ip):
         node["last_ip"] = client_ip
+        return L.record_ip(node, client_ip)
+    return False
 
 
 def verified_node(d):
-    """کامپیوترِ نامِ داده‌شده را برمی‌گرداند به شرطِ آن‌که کلیدِ میزبانِ فرستاده‌شده با کلیدِ سنجاق‌شدهٔ آن یکی باشد."""
+    """کامپیوترِ مورد نظر: روی کانالِ کامپیوتر همان که کلیدش وارد شده؛ روی کانالِ دعوت، کامپیوترِ نامِ داده‌شده به شرطِ آن‌که
+    کلیدِ میزبانِ فرستاده‌شده با کلیدِ سنجاق‌شدهٔ آن یکی باشد."""
+    if CH["node"]:
+        node = L.node_load(CH["node"])
+        if not node:
+            fail("this computer is not enrolled")
+        return node
     node = L.node_load(d.get("name"))
     if not node:
         fail("this computer is not enrolled")
@@ -79,8 +98,8 @@ def verified_node(d):
 
 
 def enroll(client_ip):
-    """ثبتِ کامپیوتر: کلیدِ تونلش در pcremote (فقط پورتِ خودش)، کلیدِ میزبانش در pc_known_hosts، رکورد در nodes/.
-    در پاسخ: پورت، کلیدِ مدیر، کلیدهای کنترلرها (تا روی کامپیوتر مجاز شوند) و تنظیماتِ سرورِ RustDesk."""
+    """ثبتِ کامپیوتر: کلیدِ تونلش در pcremote (فقط پورتِ خودش)، همان کلید به‌عنوان «کانالِ کامپیوتر» در pcenroll، کلیدِ میزبانش در
+    pc_known_hosts، رکورد در nodes/. در پاسخ: پورت، کلیدِ مدیر، کلیدهای کنترلرها (تا روی کامپیوتر مجاز شوند) و تنظیماتِ RustDesk."""
     d = stdin_json()
     name = L.slug(d.get("computer"))
     user = str(d.get("user") or "").strip()
@@ -90,28 +109,30 @@ def enroll(client_ip):
         fail("bad Windows user name")
     if not tunnel or not host:
         fail("keys must be ssh-ed25519")
-    node = L.node_load(name) or {}
     host_line = "%s %s" % (host.group(1), host.group(2))
-    if node.get("host_key") and node["host_key"] != host_line:
-        # یک کامپیوترِ ثبت‌شده فقط با «خودش» (همان کلیدِ میزبانِ sshd) جایگزین می‌شود: فایلِ کپی‌شده جایش را نمی‌گیرد
-        fail("a computer named '%s' is already registered (with another host key). If this is a reinstall, the "
-             "administrator first runs:  pc remove %s" % (name, name))
-    port = node.get("port")
-    if not port:
-        used = {n.get("port") for n in L.nodes()}
-        port = L.PORT_BASE + 1
-        while port in used:
-            port += 1
-    marker = " pc:%s" % name
-    lines = [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)]
-    lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
-    L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
-    L.pin_host("127.0.0.1", port, host_line)                          # کلیدِ میزبانِ خودِ کامپیوتر: سنجاق، هرگز accept-new
-    node.update({"name": name, "port": port, "user": user, "host_key": host_line, "computer": str(d.get("computer") or "")[:60],
-                 "windows": str(d.get("windows") or "")[:120], "enrolled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                 "invite": sys.argv[1]})
-    touch(node, client_ip)
-    L.node_save(node)
+    with L.node_lock():
+        node = L.node_load(name) or {}
+        if node.get("host_key") and node["host_key"] != host_line:
+            # یک کامپیوترِ ثبت‌شده فقط با «خودش» (همان کلیدِ میزبانِ sshd) جایگزین می‌شود: فایلِ کپی‌شده جایش را نمی‌گیرد
+            fail("a computer named '%s' is already registered (with another host key). If this is a reinstall, the "
+                 "administrator first runs:  pc remove %s" % (name, name))
+        port = node.get("port")
+        if not port:
+            used = {n.get("port") for n in L.nodes()}
+            port = L.PORT_BASE + 1
+            while port in used:
+                port += 1
+        marker = " pc:%s" % name
+        lines = [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)]
+        lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
+        L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
+        L.set_node_key(name, "%s %s" % (tunnel.group(1), tunnel.group(2)))     # از این پس خودِ کامپیوتر هم می‌تواند گزارش بدهد
+        L.pin_host("127.0.0.1", port, host_line)                          # کلیدِ میزبانِ خودِ کامپیوتر: سنجاق، هرگز accept-new
+        node.update({"name": name, "port": port, "user": user, "host_key": host_line, "computer": str(d.get("computer") or "")[:60],
+                     "windows": str(d.get("windows") or "")[:120], "enrolled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "invite": sys.argv[1]})
+        touch(node, client_ip)
+        L.node_save(node)
     L.sync_ctl_keys()                                                  # پورتِ تازه به permitopen ِ کنترلرها اضافه شود
     with open(L.ADMIN + ".pub", encoding="utf-8") as fh:
         admin = fh.read().split()
@@ -123,7 +144,7 @@ def enroll(client_ip):
 def check(client_ip):
     """آیا مدیر (کلیدِ pc_admin) از راهِ تونلِ این کامپیوتر وارد می‌شود؟ (گامِ آخرِ راه‌اندازی)"""
     d = stdin_json()
-    node = L.node_load(d.get("name"))
+    node = L.node_load(CH["node"] or d.get("name"))
     if not node:
         fail("this computer is not enrolled")
     b = L.banner("127.0.0.1", node["port"])
@@ -133,10 +154,12 @@ def check(client_ip):
                        capture_output=True, timeout=60)
     out = (p.stdout + p.stderr).decode("utf-8", "replace")
     if p.returncode == 0 and "pc-remote-ok" in out:
-        node["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        touch(node, client_ip)
-        L.node_save(node)
-        print(json.dumps({"ok": True, "message": b}))
+        def ok(n):
+            """زمانِ آخرین «check» ِ موفق و IP ِ مبدأ را زیرِ قفل در رکوردِ کامپیوتر می‌گذارد."""
+            n["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            touch(n, client_ip)
+        L.node_patch(node["name"], ok)
+        print(json.dumps({"ok": True, "message": b, "server_time": int(time.time())}))
     else:
         fail("login through the tunnel failed: " + out.strip()[-400:])
 
@@ -150,10 +173,13 @@ def gui(client_ip):
         fail("bad RustDesk id")
     if not L.RD_PW_RE.match(pw):
         fail("bad RustDesk password (8-64 letters/digits)")
-    node["rd"] = {"id": rid, "password": pw, "version": str(d.get("rd_version") or "")[:20],
-                  "registered_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    touch(node, client_ip)
-    L.node_save(node)
+
+    def put(n):
+        """شناسه و رمزِ RustDesk ِ کامپیوتر را زیرِ قفل در رکورد می‌گذارد."""
+        n["rd"] = {"id": rid, "password": pw, "version": str(d.get("rd_version") or "")[:20],
+                   "registered_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        touch(n, client_ip)
+    L.node_patch(node["name"], put)
     online = L.rd_online([rid]).get(rid)
     print(json.dumps({"ok": True, "online": online, "id": rid}))
 
@@ -166,28 +192,150 @@ def direct(client_ip):
     ssh_port, rd_port = int(d.get("ssh_port") or 0), int(d.get("rd_port") or 0)
     if not (0 <= ssh_port <= 65535 and 0 <= rd_port <= 65535):
         fail("bad port")
-    touch(node, client_ip)
-    old = node.get("direct")
-    if old:
-        L.unpin_host(old["host"], old["port"])
-    node.pop("direct", None)
-    if ssh_port:
-        host = node.get("last_ip")
-        if not host:
-            fail("the server does not know this computer's address")
-        node["direct"] = {"host": host, "port": ssh_port, "set_by": "computer"}
-        L.pin_host(host, ssh_port, node["host_key"])
-    if rd_port:
-        node["rd_direct_port"] = rd_port
+    res = {}
+
+    def put(n):
+        """«حالتِ IP ثابت» (مسیرِ مستقیم) را زیرِ قفل در رکورد ثبت یا خاموش می‌کند."""
+        touch(n, client_ip)
+        old = n.get("direct")
+        if old:
+            L.unpin_host(old["host"], old["port"])
+        n.pop("direct", None)
+        if ssh_port:
+            host = n.get("last_ip")
+            if not host:
+                res["err"] = "the server does not know this computer's address"
+                return
+            n["direct"] = {"host": host, "port": ssh_port, "set_by": "computer"}
+            L.pin_host(host, ssh_port, n["host_key"])
+        if rd_port:
+            n["rd_direct_port"] = rd_port
+        else:
+            n.pop("rd_direct_port", None)
+        res["node"] = n
+    L.node_patch(node["name"], put)
+    if res.get("err"):
+        fail(res["err"])
+    n = res["node"]
+    print(json.dumps({"ok": True, "host": n.get("last_ip", ""), "direct": n.get("direct"), "rd_direct_port": rd_port}))
+
+
+def _s(v, n):
+    """مقدارِ دلخواه ← رشتهٔ کوتاه‌شده (برای گزارش‌های کامپیوتر؛ هرگز به کدِ دیگری نمی‌رسد)."""
+    return str(v if v is not None else "")[:n]
+
+
+def clean_health(d):
+    """گزارشِ سلامتِ ارسالی را به قالبِ ثابت و کوچک درمی‌آورد (هر رشته کوتاه، فقط کلیدهای شناخته‌شده، کدِ خطا فقط PCR-Exxx)."""
+    h = {"version": _s(d.get("version"), 20), "ok": bool(d.get("ok", True)), "windows": _s(d.get("windows"), 120),
+         "checks": {}, "last_error": None, "repairs": [], "local_ips": [], "rd_id": _s(d.get("rd_id"), 20),
+         "clock_skew_s": None, "disk_free_mb": None, "behind_nat": None, "uptime_h": None, "boot": bool(d.get("boot", False))}
+    for k in ("clock_skew_s", "disk_free_mb", "uptime_h"):
+        try:
+            h[k] = int(d.get(k))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(d.get("behind_nat"), bool):
+        h["behind_nat"] = d["behind_nat"]
+    for k, c in list((d.get("checks") or {}).items())[:40]:
+        if not isinstance(c, dict):
+            continue
+        code = _s(c.get("code"), 12)
+        h["checks"][re.sub(r"[^A-Za-z0-9_.-]", "_", _s(k, 40))] = {"ok": c.get("ok") if isinstance(c.get("ok"), bool) else None,
+                                                                 "code": code if CODE_RE.match(code) else "", "detail": _s(c.get("detail"), 200)}
+    le = d.get("last_error")
+    if isinstance(le, dict) and CODE_RE.match(_s(le.get("code"), 12)):
+        h["last_error"] = {"code": le["code"], "message": _s(le.get("message"), 300), "step": _s(le.get("step"), 60), "at": _s(le.get("at"), 30)}
+    h["repairs"] = [_s(x, 120) for x in (d.get("repairs") or [])[:10]]
+    h["local_ips"] = [ip for ip in [_s(x, 45) for x in (d.get("local_ips") or [])[:6]] if IP_RE.match(ip)]
+    return h
+
+
+def health(client_ip):
+    """گزارشِ سلامتِ عاملِ کامپیوتر (هر ۵ دقیقه و هنگامِ بوت): ذخیره می‌شود، IP ِ عوض‌شونده در حالتِ مستقیم به‌روز می‌شود، و در پاسخ
+    وضعِ دیدهٔ سرور (تونل بالاست؟ RustDesk آنلاین است؟) + ساعتِ سرور + فهرستِ تازهٔ کلیدهای کنترلر برمی‌گردد (کلیدِ کنترلر به
+    کامپیوترِ آفلاین هم همین‌طور خودکار می‌رسد؛ pc sync-keys دستی لازم نیست)."""
+    if not CH["node"]:
+        fail("health reports come only from an enrolled computer")
+    d = stdin_json(65536)
+    h = clean_health(d)
+    node = L.node_load(CH["node"])
+    if not node:
+        fail("this computer is not enrolled")
+    rid = (node.get("rd") or {}).get("id") or ""
+    online = L.rd_online([rid]).get(rid) if rid else None
+    tunnel = L.up(node["port"])
+
+    def put(n):
+        """گزارشِ سلامتِ عامل را زیرِ قفل در رکورد می‌گذارد (و می‌گوید IP ِ مبدأ عوض شده یا نه)."""
+        changed = touch(n, client_ip)
+        h["at"] = L.now_str()
+        h["at_epoch"] = time.time()
+        n["health"] = h
+        dr = n.get("direct")
+        if changed and dr and dr.get("set_by") == "computer" and n.get("last_ip") and dr.get("host") != n["last_ip"]:
+            L.unpin_host(dr["host"], dr["port"])                       # IP ِ عوض‌شونده: مسیرِ مستقیم همراهِ IP ِ تازه می‌آید
+            dr["host"] = n["last_ip"]
+            L.pin_host(dr["host"], dr["port"], n["host_key"])
+    n2 = L.node_patch(node["name"], put)
+    print(json.dumps({"ok": True, "server_time": int(time.time()), "tunnel_up": tunnel, "rd_online": online,
+                      "ctl_pubkeys": L.ctl_pubkey_lines(include_selftest=node["name"].startswith("pcr-selftest")),
+                      "client_ip": client_ip, "agent_latest": L.AGENT_VERSION, "direct": n2.get("direct") if n2 else None,
+                      "rd": {"host": L.RD_HOST, "port": L.RD_PORT, "relay": L.RD_RELAY_PORT, "key": L.rd_key()}}))
+
+
+def diag(client_ip):
+    """لاگ و اطلاعاتِ عیب‌یابیِ کامپیوتر را در logs/ می‌گذارد تا `pc doctor NAME` نشانش بدهد. کامپیوتری که هنوز ثبت نشده (کانالِ دعوت)
+    در logs/_enroll ذخیره می‌شود تا شکستِ نصب هم دیده شود."""
+    d = stdin_json(400000)
+    rec = {"at": L.now_str(), "from": client_ip, "kind": _s(d.get("kind"), 20) or "setup", "computer": _s(d.get("computer"), 60),
+           "log": _s(d.get("log"), 200000), "diagnostics": d.get("diagnostics") if isinstance(d.get("diagnostics"), dict) else {},
+           "last_error": d.get("last_error") if isinstance(d.get("last_error"), dict) else None}
+    if len(json.dumps(rec["diagnostics"])) > 60000:
+        rec["diagnostics"] = {"_cut": "diagnostics were too large"}
+    if CH["node"]:
+        path = L.store_report(CH["node"], "diag", rec, keep=5)
+        L.node_patch(CH["node"], lambda n: touch(n, client_ip))
     else:
-        node.pop("rd_direct_port", None)
-    L.node_save(node)
-    print(json.dumps({"ok": True, "host": node.get("last_ip", ""), "direct": node.get("direct"), "rd_direct_port": rd_port}))
+        path = L.store_report("_enroll", "diag-" + L.slug(rec["computer"]), rec, keep=3)
+    print(json.dumps({"ok": True, "stored": os.path.basename(path)}))
+
+
+def probe(client_ip):
+    """سرور از بیرون به «IP ِ عمومیِ همین کامپیوتر» و پورتِ داده‌شده وصل می‌شود و می‌بیند آن‌جا همان شنونده‌ای که کامپیوتر موقتاً
+    بالا آورده (با nonce) جواب می‌دهد یا نه ← تشخیصِ «IP ِ عمومی/ثابتِ قابل‌دسترس» از «پشتِ NAT». فقط به IP ِ خودِ صدازننده وصل می‌شود."""
+    d = stdin_json()
+    port = int(d.get("port") or 0)
+    nonce = _s(d.get("nonce"), 40)
+    if not (1 <= port <= 65535) or not re.match(r"^[A-Za-z0-9]{8,40}$", nonce) or not client_ip or not IP_RE.match(client_ip):
+        fail("bad probe request")
+    reachable, detail = False, ""
+    try:
+        with socket.create_connection((client_ip, port), timeout=6) as s:
+            s.settimeout(6)
+            data = s.recv(100)
+        reachable = nonce.encode() in data
+        detail = "answered" if reachable else "something else answered on that port"
+    except OSError as e:
+        detail = str(e)[:120]
+    if CH["node"]:
+        def put(n):
+            """نتیجهٔ آخرین سنجشِ «از بیرون در دسترس است؟» را در رکورد می‌گذارد."""
+            n["probe"] = {"at": L.now_str(), "port": port, "reachable": reachable, "ip": client_ip}
+        L.node_patch(CH["node"], put)
+    print(json.dumps({"ok": True, "reachable": reachable, "ip": client_ip, "port": port, "detail": detail}))
+
+
+def ping(client_ip):
+    """درخواستِ سبک: ساعتِ سرور (epoch) و IP ِ عمومیِ دیده‌شدهٔ کامپیوتر. پیش از نصب برای سنجیدنِ «دعوت معتبر است؟ سرور می‌رسد؟ ساعت
+    درست است؟ پشتِ NAT هستم؟»؛ بعد از نصب برای سنجشِ اختلافِ ساعت."""
+    print(json.dumps({"ok": True, "server_time": int(time.time()), "client_ip": client_ip, "agent_latest": L.AGENT_VERSION}))
 
 
 def enroll_ctl(client_ip):
     """ثبتِ یک کنترلر: کلیدِ عمومیِ ssh ِ رایانهٔ مالک (کلیدِ خصوصی هرگز از آن رایانه بیرون نمی‌آید). کلید در pcctl محدود می‌شود
-    (فقط list/ping/rustdesk-exe + پورت‌فورواردِ تونلِ کامپیوترها)؛ و در پس‌زمینه به کامپیوترهای آنلاین هم مجاز می‌شود."""
+    (فقط list/ping/doctor/rustdesk-exe + پورت‌فورواردِ تونلِ کامپیوترها)؛ به کامپیوترهای آنلاین فوراً مجاز می‌شود و کامپیوترهای
+    آفلاین هنگامِ آنلاین‌شدن از راهِ گزارشِ سلامت (health) آن را می‌گیرند."""
     d = stdin_json()
     key = L.KEY_RE.match(str(d.get("pubkey") or "").strip())
     if not key:
@@ -214,17 +362,30 @@ def enroll_ctl(client_ip):
     print(json.dumps({"ok": True, "id": cid, "server": L.server_info()}))
 
 
-PC_REQUESTS = {"enroll": enroll, "check": check, "gui": gui, "direct": direct}
+PC_REQUESTS = {"enroll": enroll, "check": check, "gui": gui, "direct": direct, "probe": probe, "diag": diag, "ping": ping}
+NODE_REQUESTS = {"health": health, "check": check, "gui": gui, "direct": direct, "probe": probe, "diag": diag, "ping": ping}
 CTL_REQUESTS = {"enroll-ctl": enroll_ctl}
 
 
 def main():
-    """نقطهٔ ورود: دعوتِ معتبر + درخواستِ مجازِ همان نوعِ دعوت، وگرنه خطا."""
+    """نقطهٔ ورود: هویتِ معتبر (دعوتِ زنده یا کانالِ کامپیوتر) + درخواستِ مجازِ همان نوع، وگرنه خطا."""
     if len(sys.argv) not in (3, 4):
         fail("usage")
-    invite, request = sys.argv[1], sys.argv[2].strip()
+    ident, request = sys.argv[1], sys.argv[2].strip()
     client_ip = sys.argv[3].strip() if len(sys.argv) == 4 else ""
-    inv = L.read_json(L.INVITES, {}).get(invite)
+    if ident.startswith(L.NODE_PREFIX):                               # کانالِ کامپیوتر: کلیدِ تونلِ خودش
+        name = ident[len(L.NODE_PREFIX):]
+        if not L.node_load(name):
+            fail("this computer is not enrolled (any more)")
+        CH["node"] = L.slug(name)
+        if request in NODE_REQUESTS:
+            return NODE_REQUESTS[request](client_ip)
+        if request == "openssh-zip":
+            return stream_file(L.ZIP_PATH)
+        if request == "rustdesk-exe":
+            return stream_file(L.RD_CLIENT_PATH)
+        fail("unknown request")
+    inv = L.read_json(L.INVITES, {}).get(ident)
     if not inv or float(inv.get("expires", 0)) < time.time():
         fail("this setup file has expired - ask for a new one")
     kind = inv.get("kind", "pc")

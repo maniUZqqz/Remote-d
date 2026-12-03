@@ -13,6 +13,7 @@ __pycache__/
 *.pyc
 pcr.local.env
 ctl/
+logs/
 rustdesk-server/
 windows/*.exe
 PC-Remote-Controller-*.bat
