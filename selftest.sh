@@ -143,9 +143,10 @@ out=$(printf '{"kind":"agent","computer":"PCR-SELFTEST","log":"line-one\\nline-t
 out=$($PC doctor pcr-selftest --log); has "pc doctor --log: the log the computer sent" "$out" "line-two-tail"
 out=$(printf '{"kind":"setup","computer":"UNENROLLED-PC","log":"enroll failed here","last_error":{"code":"PCR-E021","message":"expired"}}' | ssh "${O[@]}" "$U_ENR@$HOST" diag); has "diag through the invitation (a computer that never enrolled)" "$out" '"stored"'
 out=$($PC doctor); has "pc doctor (no name): lists the failed install of a computer that never enrolled" "$out" "UNENROLLED-PC"
-python3 - 2301 abcdefgh12345678 <<'PYEOF' &
+# «ما» برای سرور همان نشانیِ $HOST است (روی جعبهٔ آزمایش 127.0.0.1، روی سرورِ واقعی نشانیِ عمومی)؛ پس شنونده روی همان نشانی گوش می‌دهد (فقط ≤۲۰ ثانیه، فقط یک رشتهٔ ساختگی)
+python3 - 2301 abcdefgh12345678 "$HOST" <<'PYEOF' &
 import socket, sys
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(2); s.settimeout(20)
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((sys.argv[3], int(sys.argv[1]))); s.listen(2); s.settimeout(20)
 for _ in range(2):
     try:
         c, _a = s.accept(); c.sendall(("SSH-2.0-PCR-PROBE-" + sys.argv[2] + "\r\n").encode()); c.close()
@@ -170,7 +171,7 @@ def put(n):
 L.pin_host("10.9.8.7", 2299, L.node_load("pcr-selftest")["host_key"]); L.node_patch("pcr-selftest", put)
 PYEOF
 echo '{"version":"2.0.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health > /dev/null
-out=$($PC list --json); has "changing IP: the computer's own direct route follows its new address" "$out" '"host": "127.0.0.1"'
+out=$($PC list --json); has "changing IP: the computer's own direct route follows its new address" "$out" "\"host\": \"$HOST\""         # آدرسی که سرور از ما می‌بیند = $HOST
 has "changing IP: the history keeps both addresses" "$out" '"ip_changes": 2'
 $PC del-direct pcr-selftest > /dev/null
 out=$(python3 "$(dirname "$PCBIN")/pc-watch"); has "pc-watch: records that the computer is up (and since when)" "$out" "pcr-selftest up since"
