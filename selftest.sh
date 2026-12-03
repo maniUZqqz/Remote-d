@@ -348,5 +348,9 @@ rm -f "$(dirname "$PCBIN")"/../logs/_enroll/diag-unenrolled-pc-*.json 2>/dev/nul
 out=$($PC); hasnt "no leftovers in pc list" "$out" "pcr-selftest"
 LEFT1=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)
 [ "$LEFT1" -le "$LEFT0" ] && ok "no /tmp/pcr-live-test-*.bin file was left behind by the live test" || bad "the live test left temporary files in /tmp" "($LEFT0 before, $LEFT1 after)"
+# پوشهٔ موقتِ خودِ آزمون (کلیدهای کامپیوترِ ساختگی) در پایانِ آزمونِ موفق پاک می‌شود (در شکست برای بررسی می‌ماند)؛ فقط دو مسیرِ شناخته‌شده پاک می‌شود
+case "$T" in
+  /tmp/pct|*/sbx/t) if [ "$FAIL" = 0 ]; then rm -rf "$T"; [ ! -e "$T" ] && ok "the test's own scratch folder (the stand-in's keys) is removed" || bad "the test's scratch folder is still there" "($T)"; fi ;;
+esac
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
