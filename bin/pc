@@ -8,7 +8,7 @@
     pc revoke ID                 دعوت را همان لحظه باطل می‌کند (کلید و فایلش)
     pc NAME                      PowerShell ِ تعاملی (Administrator): اول مستقیم (اگر IP ثابت ثبت شده)، وگرنه از تونل
     pc NAME run 'فرمان'          یک فرمانِ PowerShell
-    pc NAME put محلی راه‌دور      فرستادنِ فایل    (راه‌دور مثلِ C:/Users/QQz/Desktop/x.txt)
+    pc NAME put محلی راه‌دور      فرستادنِ فایل    (راه‌دور مثلِ C:/Users/USER/Desktop/x.txt)
     pc NAME get راه‌دور محلی      گرفتنِ فایل
     pc NAME gui                  شناسه و رمزِ RustDesk ِ آن کامپیوتر (تصویرِ گرافیکی) + راهِ وصل شدن
     pc NAME rdp [پورت] [--enable] [--launch]   فرمانِ ssh -L برای RDP (ویندوزِ Pro) از راهِ همین تونل

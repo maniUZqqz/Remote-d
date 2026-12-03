@@ -109,7 +109,7 @@ pc invite-ctl 720    # فایلِ کنترلرِ رایانهٔ مالک
 | `pc` / `pc list [--gui] [--json]` | فهرستِ کامپیوترها (تونل، مسیرِ مستقیم، RustDesk: شناسه/آنلاین؛ `--gui` رمز را هم می‌گوید) و دعوت‌ها و کنترلرها |
 | `pc NAME` | PowerShell ِ تعاملی با دسترسیِ Administrator (اول مستقیم اگر IP ثابت ثبت شده و جواب می‌دهد، وگرنه تونل) |
 | `pc NAME run 'فرمان'` | اجرای یک فرمانِ PowerShell |
-| `pc NAME put محلی راه‌دور` / `get راه‌دور محلی` | فرستادن/گرفتنِ فایل (راه‌دور مثلِ `C:/Users/QQz/Desktop/x.txt`) |
+| `pc NAME put محلی راه‌دور` / `get راه‌دور محلی` | فرستادن/گرفتنِ فایل (راه‌دور مثلِ `C:/Users/USER/Desktop/x.txt`) |
 | `pc NAME gui` | شناسه و رمزِ RustDesk ِ آن کامپیوتر و راهِ وصل شدن |
 | `pc NAME rdp [پورت] [--enable] [--launch]` | فرمانِ `ssh -L` برای RDP از تونل (ویندوزِ Pro) |
 | `pc NAME upgrade [ساعت]` | فایلِ راه‌اندازیِ تازه را روی کامپیوترِ قدیمی می‌فرستد و بی‌صدا اجرا می‌کند (RustDesk و… اضافه می‌شود) |
@@ -257,7 +257,7 @@ One `.bat` with an embedded PowerShell WinForms window (Persian, right-to-left, 
 | `pc` / `pc list [--gui] [--json]` | list the computers (tunnel, direct route, RustDesk ID/online; `--gui` also shows the password), the invitations and the controllers |
 | `pc NAME` | interactive PowerShell as Administrator (direct first if a fixed address is registered and answers, otherwise the tunnel) |
 | `pc NAME run 'COMMAND'` | run one PowerShell command |
-| `pc NAME put LOCAL REMOTE` / `get REMOTE LOCAL` | copy a file (REMOTE like `C:/Users/QQz/Desktop/x.txt`) |
+| `pc NAME put LOCAL REMOTE` / `get REMOTE LOCAL` | copy a file (REMOTE like `C:/Users/USER/Desktop/x.txt`) |
 | `pc NAME gui` | the computer's RustDesk ID and password and how to connect |
 | `pc NAME rdp [PORT] [--enable] [--launch]` | the `ssh -L` command for RDP through the tunnel (Windows Pro) |
 | `pc NAME upgrade [HOURS]` | sends a fresh setup file to an old computer and runs it silently (adds RustDesk etc.) |
