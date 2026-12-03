@@ -25,7 +25,8 @@ bad() { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
 has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "(missing «$3»; got: ${2:0:240})";; esac; }
 hasnt() { case "$2" in *"$3"*) bad "$1" "(unexpected «$3»)";; *) ok "$1";; esac; }
 pj() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }          # JSON ← یک عبارتِ پایتون
-# پاک‌سازیِ پایانیِ آزمون (روی هر خروج): تونلِ ساختگی، sshd ِ ساختگی و حلقهٔ نبضِ RustDesk را می‌بندد
+# پاک‌سازیِ پایانیِ آزمون (روی هر خروج): تونلِ ساختگی، sshd ِ ساختگی و حلقهٔ نبضِ RustDesk را می‌بندد.
+# مهم: باید پیش از پاک‌کردنِ پوشهٔ $T اجرا شود (pid ِ sshd در $T/sshd.pid است)؛ وگرنه sshd ِ ساختگی روی ۲۲۹۹ می‌ماند و اجرای بعدی می‌شکند
 cleanup() {
   [ -n "$KA" ] && kill "$KA" 2>/dev/null
   [ -n "$TUN" ] && kill "$TUN" 2>/dev/null
@@ -99,6 +100,12 @@ UsePAM no
 Subsystem sftp /usr/lib/openssh/sftp-server
 ForceCommand $HERE/tests/fakeps.sh $T/authkeys
 CFG
+# اگر پورتِ ۲۲۹۹ از اجرای قبلیِ آزمون (یا جعبهٔ آزمایش) هنوز اشغال است، sshd ِ ساختگیِ این اجرا بالا نمی‌آید و همهٔ بررسی‌های تونل بی‌دلیل می‌شکنند؛ همین‌جا و روشن بگو
+if ss -ltnH 2>/dev/null | grep -qE '127\.0\.0\.1:2299( |$)'; then
+  echo "FAIL  the stand-in port 127.0.0.1:2299 is already in use (a leftover stand-in sshd of an earlier test run): $(ss -ltnpH | grep ':2299 ' | head -1)"
+  echo "      stop that process (kill the pid shown above; it is a test leftover) and run the selftest again."
+  echo "RESULT: 0 passed, 1 failed"; exit 1
+fi
 /usr/sbin/sshd -f "$T/sshd_config"; sleep 1
 HKLINE="$(cut -d' ' -f1,2 "$T/hostkey.pub")"
 
@@ -350,7 +357,7 @@ LEFT1=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)
 [ "$LEFT1" -le "$LEFT0" ] && ok "no /tmp/pcr-live-test-*.bin file was left behind by the live test" || bad "the live test left temporary files in /tmp" "($LEFT0 before, $LEFT1 after)"
 # پوشهٔ موقتِ خودِ آزمون (کلیدهای کامپیوترِ ساختگی) در پایانِ آزمونِ موفق پاک می‌شود (در شکست برای بررسی می‌ماند)؛ فقط دو مسیرِ شناخته‌شده پاک می‌شود
 case "$T" in
-  /tmp/pct|*/sbx/t) if [ "$FAIL" = 0 ]; then rm -rf "$T"; [ ! -e "$T" ] && ok "the test's own scratch folder (the stand-in's keys) is removed" || bad "the test's scratch folder is still there" "($T)"; fi ;;
+  /tmp/pct|*/sbx/t) if [ "$FAIL" = 0 ]; then cleanup; rm -rf "$T"; [ ! -e "$T" ] && ok "the test's own scratch folder (the stand-in's keys) is removed" || bad "the test's scratch folder is still there" "($T)"; fi ;;
 esac
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
