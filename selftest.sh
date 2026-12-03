@@ -48,6 +48,8 @@ if [ -z "${PCR_SANDBOX:-}" ]; then
   sudo -l -U "$U_CTL" 2>/dev/null | grep -q "pc-ctl" && ok "sudo rule for $U_CTL" || bad "sudo rule for $U_CTL" ""
 fi
 out=$($PC rd 2>&1)
+# hbbs needs a few seconds after a (re)start before it counts a freshly registered ID as online (install.sh restarts it): look again for up to ~40 s before calling it a failure
+for _ in 1 2 3 4 5 6 7 8; do case "$out" in *FAIL*) sleep 5; out=$($PC rd 2>&1) ;; *) break ;; esac; done
 has "RustDesk: ports, UDP registration, online query, relay (pc rd)" "$out" "OK   relay pairing"
 hasnt "pc rd: nothing failed" "$out" "FAIL"
 echo "$out" | grep -Eq "hbbs +active" && echo "$out" | grep -Eq "hbbr +active" && ok "pc rd: hbbs and hbbr services active" || bad "pc rd: hbbs and hbbr services active" ""
