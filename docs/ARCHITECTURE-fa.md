@@ -37,10 +37,10 @@
 
 **ثبت‌نامِ کامپیوتر** (`PC-Remote-Setup.bat`، هشت گام): Setup کلیدِ دعوتِ داخلِ فایل را فقط برای لحظهٔ درخواست روی دیسک می‌گذارد (`Use-InviteKey`) و با `ssh pcenroll@SERVER enroll` (JSON روی stdin) ثبت می‌کند: سرور پورتِ تونل را می‌دهد، کلیدِ تونل را در `pcremote` (با `permitlisten` ِ همان پورت) و کلیدِ میزبانِ sshd را در `/root/.ssh/pc_known_hosts` (سنجاق) می‌گذارد، و کلیدِ مدیر + کلیدِ کنترلرها + تنظیماتِ RustDesk را پس می‌دهد. ثبتِ دوبارهٔ همان نام فقط با همان کلیدِ میزبان.
 **تونل:** کارِ زمان‌بندی‌شدهٔ SYSTEM (`\PCRemote\PC Remote tunnel`) فایلِ `tunnel.cmd` را اجرا می‌کند: `ssh -N -R 127.0.0.1:PORT:127.0.0.1:22 pcremote@SERVER` در حلقه (۱۵ ثانیه صبر). `pc NAME` از `127.0.0.1:PORT` به sshd ِ ویندوز می‌رسد (کلیدِ `pc_admin`، کلیدِ میزبانِ سنجاق‌شده).
-**تصویر:** گامِ ۷: کلاینتِ سنجاق‌شده از سرور (کانالِ ssh، SHA-256) ← `--silent-install` ← `RustDesk2.toml` (فقط سرورِ ما: `custom-rendezvous-server`، `relay-server`، `key`؛ `approve-mode=password`، `verification-method=use-permanent-password`، LAN خاموش، `direct-server=N`) در پوشه‌های سرویس و کاربر ← `--config` و `--password` (رمزِ ۱۶ حرفیِ تصادفیِ ساخته‌شده روی کامپیوتر) ← `--get-id` ← درخواستِ `gui` به سرور (شناسه + رمز؛ فقط با کلیدِ میزبانِ ثبت‌شده) ← سرور با `OnlineRequest` می‌بیند آنلاین است. سرویسِ RustDesk تا پیش از ورود هم کار می‌کند. اتصال: کلاینتِ مالک `--connect ID --password PW` با همان کلید/سرور؛ ID ← hbbs، تصویر ← مستقیم (hole punching) یا از hbbr.
+**تصویر:** گامِ ۷: کلاینتِ سنجاق‌شده از سرور (کانالِ ssh، SHA-256) ← `--silent-install` ← `RustDesk2.toml` (فقط سرورِ ما: `custom-rendezvous-server`، `relay-server`، `key`، `api-server=https://admin.rustdesk.com` (نشانیِ «عمومی»: کلاینتِ ۱٫۵٫۳ برایش نبض/sysinfo/audit نمی‌فرستد و تلاشِ TCP-proxy هم نمی‌کند؛ خالی گذاشتن باعث می‌شد هر اتصال به `http://سرور:21114` — بسته در ufw — پست کند و بعد از راهِ hbbs زمان‌سنجی شود)؛ `approve-mode=password`، `verification-method=use-permanent-password`، LAN خاموش، `direct-server=N`) در پوشه‌های سرویس و کاربر ← `--config` و `--password` (رمزِ ۱۶ حرفیِ تصادفیِ ساخته‌شده روی کامپیوتر) ← `--get-id` ← درخواستِ `gui` به سرور (شناسه + رمز؛ فقط با کلیدِ میزبانِ ثبت‌شده) ← سرور با `OnlineRequest` می‌بیند آنلاین است. سرویسِ RustDesk تا پیش از ورود هم کار می‌کند. اتصال: کلاینتِ مالک `--connect ID --password PW` با همان کلید/سرور؛ ID ← hbbs، تصویر ← مستقیم (hole punching) یا از hbbr.
 **IP ثابت** (پیش‌فرض خاموش): `PC-Remote-Setup.bat direct ssh=2222 rd=21118 from=…` ← در بلوکِ ما در `sshd_config` یک `ListenAddress 0.0.0.0:2222` اضافه می‌شود (باز هم `PasswordAuthentication no`)، قاعدهٔ فایروالِ ویندوز فقط برای همان پورت (و در صورتِ `from`، فقط از آن آدرس‌ها)، و در RustDesk `direct-server=Y` + `direct-access-port`. به سرور خبر می‌دهد (`direct`)؛ سرور IPِ عمومیِ دیده‌شده را با پورت ثبت و کلیدِ میزبان را برای `[IP]:PORT` سنجاق می‌کند. `pc NAME` از `routes()` اول «direct» (اگر بنرِ SSH بدهد) بعد «tunnel» را می‌رود. دستیِ سرور: `pc add-direct NAME HOST|auto PORT [RDPORT]`.
 **کنترلر** (`PC-Remote-Controller.bat`): کلیدِ ed25519 ِ همان رایانه ← با دعوتِ `kind=ctl` درخواستِ `enroll-ctl` ← سرور کلیدِ عمومی را در `pcctl` (با `restrict,port-forwarding,permitopen=پورت‌های تونل,command=pc-ctl`) و (از راهِ `pc sync-keys`) در `administrators_authorized_keys` ِ کامپیوترهای آنلاین می‌گذارد. `list` ← JSON کامپیوترها + اطلاعاتِ سرورِ RustDesk + شناسه و رمز. خط فرمان/فایل/فرمان: `ssh -F ssh_config` با `ProxyJump` از `pcr-jump` (پرش) یا مستقیم. «تصویر»: کلاینتِ RustDesk (محلی یا آینهٔ سنجاق‌شده از `pc-ctl rustdesk-exe`) + `--connect`.
-**آزمونِ زنده:** `pc-live-test.timer` (هر ۲ دقیقه) ← `live-test-watch.sh`: اگر تونلِ هدف بالاست و `out/live-test.done` نیست، `live-test.sh` را اجرا می‌کند (حداکثر ۳ بار؛ بعد از موفقیت دیگر نه).
+**آزمونِ زنده:** `pc-live-test.timer` (هر ۲ دقیقه) ← `live-test-watch.sh`: اگر تونلِ هدف بالاست و `out/live-test.done` نیست، `live-test.sh` را اجرا می‌کند (حداکثر ۳ شکست؛ بعد از موفقیتِ کامل دیگر نه). هدف از `out/live-test.target` (یا `PCR_LIVE_TARGET`، یا تنها کامپیوترِ ثبت‌شده) می‌آید؛ نامِ هیچ کامپیوتری در کد نیست. کدِ خروجِ `live-test.sh`: ۰ کامل، ۱ شکست، ۲ اجرا نشد، ۳ **ناقص** (شکستی نبود ولی RustDesk هنوز روی آن کامپیوتر نیست ⇒ بخشِ ۵ آزموده نشد). کدِ ۳ «تمام» حساب نمی‌شود و تک‌نوبتی را مصرف نمی‌کند: نگهبان `partial=1` را در `out/live-test.state` می‌نویسد و فقط وقتی دوباره اجرا می‌کند که RustDesk روی آن کامپیوتر ثبت شده، یا `out/live-test.upgrade` ساخته شده، یا ۶ ساعت گذشته باشد.
 
 ## ۵. امنیت
 
@@ -48,6 +48,7 @@
 - کلیدها: تونل (فقط پورتِ خودش، بی‌شِل)، دعوتِ pc (فقط درخواست‌های `pc-enroll`)، دعوتِ ctl (فقط `enroll-ctl`)، کنترلر (فقط `pc-ctl` + پرش به پورت‌های تونل). هر کدام جدا و باطل‌شدنی.
 - `StrictHostKeyChecking=yes` همه‌جا؛ کلیدِ میزبانِ هر کامپیوتر سنجاق (سرور و کنترلر).
 - رمزِ RustDesk فقط در `nodes/*.json` (۶۰۰ root) و برای کنترلرِ ثبت‌شده؛ در لاگ/گیت/راهنمای ویندوز نیست.
+- کنترلر رمزِ RustDesk را فقط در حافظه نگه می‌دارد و هر بار از سرور می‌گیرد؛ `computers.json` ِ روی دیسک بدونِ رمز نوشته می‌شود.
 - `bin/check-public.sh` (قلابِ pre-commit): جلوی کلید، فایلِ دعوت، باینری، حالتِ زنده در گیتِ عمومی.
 - نیاز به اعتماد: root ِ سرور = Administrator ِ همهٔ کامپیوترها؛ کنترلر هم همین‌طور.
 
@@ -55,13 +56,14 @@
 
 | آزمون | چه را می‌سنجد |
 |---|---|
-| `selftest.sh` (سرور) | hbbs/hbbr، دعوت، ثبت، تونل، `pc run/put/get`، RustDesk، IP ثابت (مستقیم/بازگشت)، کنترلر (پرش، scp، محدودیت‌ها)، آزمونِ زنده و نگهبانش، ردِّ نابجاها، کلیدِ میزبانِ جعلی |
+| `selftest.sh` (سرور) | hbbs/hbbr، دعوت، ثبت، تونل، `pc run/put/get`، RustDesk (شناسهٔ ساختگی با حلقهٔ «نبض» زنده می‌ماند؛ hbbs هر شناسه را فقط ≈۳۰ ثانیه آنلاین می‌داند)، IP ثابت (مستقیم/بازگشت)، کنترلر (پرش، scp، محدودیت‌ها)، آزمونِ زنده و نگهبانش (حالتِ «ناقص» و حالتِ کامل)، ردِّ نابجاها، کلیدِ میزبانِ جعلی |
 | `tests/sandbox.sh` | همهٔ بالا روی یک نسخهٔ یک‌بارمصرف (پورت‌های آزمایشی، کاربرانِ `pcrt-*`) بدونِ دست زدن به سرورِ زنده |
 | `tests/check-windows.ps1` | تجزیهٔ PowerShell ِ هر دو قالب با تجزیه‌گرِ ویندوز، پرشدنِ جاگذارها |
 | `PC-Remote-Setup.bat dryrun` / `Controller dryrun` | هر کار فقط چاپ می‌شود (چیزی نصب/عوض نمی‌شود) |
 | `tests/win-protocol.ps1` | درخواست‌های شبکهٔ Setup با `ssh.exe` ِ واقعیِ ویندوز، دریافتِ بسته‌ها با SHA-256، متن‌های `RustDesk2.toml`/`sshd_config`، تونلِ واقعی با کلیدِ محدود |
 | کنترلر `selftest` / `list` / `run` / `put` / `get` / `screen` / `shot` | کنترلر روی ویندوزِ واقعی علیه سرورِ آزمایشی (ثبت، فهرست، پرش، scp، راه‌اندازیِ RustDesk) |
-| `bin/live-test.sh` | دو ماشینهٔ واقعی (وقتی `desktop-eafbtgq` روشن شد) |
+| `bin/live-test.sh` | دو ماشینهٔ واقعی (وقتی کامپیوترِ هدفِ `out/live-test.target` روشن شد) |
+| `bin/check-public.sh` + `check-public.deny` | پیش از هر commit: کلید/دعوت/باینری ممنوع؛ و اگر فایلِ محلیِ (بیرون از گیت) `check-public.deny` هست، هیچ‌کدام از عبارت‌های آن (ورودِ ویندوزِ مالک، نامِ کامپیوترهای واقعی) نباید در فایل‌های گیت باشد |
 
 ## ۷. ارتقا و تغییر
 

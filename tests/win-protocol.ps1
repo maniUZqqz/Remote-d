@@ -29,7 +29,7 @@ $tunnelPub = (Get-Content -LiteralPath ($tk + '.pub') -Raw).Trim()
 $hostKey = (Get-Content -LiteralPath ($hk + '.pub') -Raw).Trim()
 $hostLine = ($hostKey -split ' ')[0..1] -join ' '
 
-$info = Ask-Server 'enroll' @{ computer = 'WINTEST'; user = 'abaone'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
+$info = Ask-Server 'enroll' @{ computer = 'WINTEST'; user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
 T 'enroll through the real ssh.exe' ($info.ok -eq $true) ($info | ConvertTo-Json -Compress)
 T 'the invitation key is not left on disk after a request' (-not (Test-Path -LiteralPath (Join-Path $Root 'enroll_key'))) ''
 T 'enroll reply: name, port, admin key, RustDesk key' ($info.name -eq 'wintest' -and $info.port -gt 22800 -and $info.admin_pubkey -like 'ssh-ed25519 *' -and $info.rd.rd_key.Length -gt 20) ($info | ConvertTo-Json -Compress)
@@ -58,6 +58,9 @@ T 'direct off accepted' ($d0.ok -eq $true) ($d0 | ConvertTo-Json -Compress)
 # generated texts
 $toml = Rd-Toml 0
 T 'RustDesk2.toml: our server, key, relay, password-only, direct off' ($toml -match "custom-rendezvous-server = '$([regex]::Escape($RdHost)):$RdPort'" -and $toml -match "key = '$([regex]::Escape($RdKey))'" -and $toml -match "direct-server = 'N'" -and $toml -match "verification-method = 'use-permanent-password'") $toml
+T 'RustDesk2.toml: api-server = the public default (the client sends no heartbeat/sysinfo/audit and tries no TCP-proxy)' ($toml -match "api-server = 'https://admin.rustdesk.com'") $toml
+$cfgStr = Rd-ConfigString
+T 'rustdesk --config string is built (host/key/api/relay, reversed base64)' ($cfgStr.Length -gt 40 -and $cfgStr -notmatch '[+/=]') $cfgStr
 $toml2 = Rd-Toml 21118
 T 'RustDesk2.toml (fixed IP): direct-server Y + port' ($toml2 -match "direct-server = 'Y'" -and $toml2 -match "direct-access-port = '21118'") $toml2
 $cfgs = Configured-Text @('Port 22', '#ListenAddress 0.0.0.0', 'ListenAddress ::', 'Subsystem sftp sftp-server.exe') 0

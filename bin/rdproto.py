@@ -76,6 +76,7 @@ def parse(buf):
 
 
 def _read_varint(buf, i):
+    """یک varint ِ protobuf را از buf و از جایگاهِ i می‌خواند؛ برمی‌گرداند (عدد، جایگاهِ بعدی). (کمکیِ parse؛ داده کوتاه باشد IndexError)"""
     shift, n = 0, 0
     while True:
         b = buf[i]

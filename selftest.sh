@@ -4,6 +4,9 @@
 #   وضعیتِ سرورِ RustDesk ← دعوت ← ثبت ← تونل ← pc list/run ← RustDesk (ثبتِ شناسه، آنلاین بودن) ← حالتِ IP ثابت (مستقیم و بازگشت
 #   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
 # با متغیرهای PCR_* همان کد روی جعبهٔ آزمایش می‌دود (کاربران/پورت‌ها/پوشه‌های دیگر). کدِ خروج ۰ = همه درست.
+# نکتهٔ مهم دربارهٔ «ثبتِ شناسهٔ RustDesk»: hbbs هر شناسه را فقط حدودِ ۳۰ ثانیه «آنلاین» می‌داند (کلاینتِ واقعی هر چند ثانیه دوباره ثبت می‌کند).
+# پس شناسهٔ ساختگی با یک حلقهٔ «نبض» (rd_keepalive) تا پایانِ آزمون زنده نگه داشته می‌شود؛ وگرنه بخشِ ۷ب (نگهبانِ آزمونِ زنده)
+# که چند دقیقه بعد از ثبتِ بخشِ ۵ می‌رسد، شناسه را «آفلاین» می‌دید و بسته به سرعتِ سرور گاهی می‌شکست.
 set -u
 PC=${PCR_PC:-pc}
 HOST=${PCR_PUBLIC_HOST:-87.107.160.17}; SSHP=${PCR_SSH_PORT:-22}
@@ -14,18 +17,22 @@ PCBIN=$(readlink -f "$(command -v "$PC")")
 HERE=$(dirname "$(dirname "$PCBIN")")
 RDPROTO=$(dirname "$PCBIN")/rdproto.py
 T=${PCR_TEST_DIR:-/tmp/pct}; rm -rf "$T"; mkdir -p "$T"; chmod 700 "$T"
-PASS=0; FAIL=0; TUN=""
+PASS=0; FAIL=0; TUN=""; KA=""
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
 has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "(missing «$3»; got: ${2:0:240})";; esac; }
 hasnt() { case "$2" in *"$3"*) bad "$1" "(unexpected «$3»)";; *) ok "$1";; esac; }
 pj() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }          # JSON ← یک عبارتِ پایتون
+# پاک‌سازیِ پایانیِ آزمون (روی هر خروج): تونلِ ساختگی، sshd ِ ساختگی و حلقهٔ نبضِ RustDesk را می‌بندد
 cleanup() {
+  [ -n "$KA" ] && kill "$KA" 2>/dev/null
   [ -n "$TUN" ] && kill "$TUN" 2>/dev/null
   [ -f "$T/sshd.pid" ] && kill "$(cat "$T/sshd.pid")" 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
+# حلقهٔ نبض: شناسهٔ ساختگیِ $RID را هر ۸ ثانیه در hbbs دوباره ثبت می‌کند (مثلِ کلاینتِ واقعی) تا «آنلاین» بماند
+rd_keepalive() { while :; do python3 "$RDPROTO" register "$RDH:$RDP" "$RID" >/dev/null 2>&1; sleep 8; done; }
 tunnel_up() {                                                                       # تونلِ ساختگی: -R روی پورتِ کامپیوتر
   ssh -i "$T/tunnel_key" -p "$SSHP" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/known_hosts" \
       -o ExitOnForwardFailure=yes -N -R "127.0.0.1:$PORT:127.0.0.1:2299" "$U_TUN@$HOST" &
@@ -103,8 +110,22 @@ out=$($PC pcr-selftest run 'anything'); has "pc NAME run" "$out" "fake-ps: anyth
 out=$(PC_VERBOSE=1 $PC pcr-selftest run 'x' 2>&1); has "the route is the tunnel" "$out" "route: tunnel"
 out=$($PC pcr-selftest rdp 2>&1); has "pc NAME rdp: the ssh -L command for RDP through the tunnel" "$out" "3389"
 
+echo "=== 4b. a live test BEFORE RustDesk exists on the computer: it must pass but count as INCOMPLETE, and must not use up the one-shot"
+mkdir -p "$T/liveout"       # the watcher's state/marker folder for this test (never the live out/)
+export PCR_LIVE_STANDIN=1 PCR_LIVE_REMOTE_TMP=/tmp PCR_PC=$PCBIN PCR_LIVE_LOG=$T/live.log PCR_LIVE_OUT=$T/liveout PCR_LIVE_TARGET=pcr-selftest
+out=$(bash "$HERE/bin/live-test.sh" pcr-selftest 2>&1); lrc=$?
+[ "$lrc" = 3 ] && ok "live-test.sh: nothing failed but RustDesk is missing => exit code 3 (incomplete), not 0" || bad "live-test.sh incomplete exit code" "($lrc; expected 3)"
+has "live-test.sh: says it is incomplete and how to finish it" "$out" "INCOMPLETE"
+bash "$HERE/bin/live-test-watch.sh"
+[ ! -e "$T/liveout/live-test.done" ] && ok "live-test-watch.sh: an incomplete test does NOT write live-test.done (the real test is still to come)" || bad "live-test-watch.sh wrote live-test.done after an incomplete test" "$(cat "$T/liveout/live-test.done")"
+has "live-test-watch.sh: the state remembers it was partial" "$(cat "$T/liveout/live-test.state" 2>/dev/null)" "partial=1"
+before=$(wc -l < "$T/live.log")
+PCR_LIVE_MIN_GAP=0 bash "$HERE/bin/live-test-watch.sh"
+[ "$(wc -l < "$T/live.log")" = "$before" ] && ok "live-test-watch.sh: nothing changed on the computer => it does not run again every 2 minutes" || bad "live-test-watch.sh re-ran an incomplete test without a reason" ""
+
 echo "=== 5. RustDesk (a synthetic ID registered with hbbs the way a real client does)"
 RID=$(python3 "$RDPROTO" register "$RDH:$RDP" | awk '{print $2}')
+rd_keepalive & KA=$!
 PW=$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_letters+string.digits) for _ in range(14)))')
 out=$(printf '{"name":"pcr-selftest","host_key":"%s","rd_id":"%s","rd_password":"%s","rd_version":"1.5.3"}' "$HKLINE" "$RID" "$PW" | ssh "${O[@]}" "$U_ENR@$HOST" gui)
 has "gui request accepted and hbbs sees the ID online" "$out" '"online": true'
@@ -198,19 +219,20 @@ out=$(ssh -F "$T/ctl_ssh_config" pcr-wrong hostname 2>&1); hasnt "a jump to any 
 out=$(ssh -F "$T/ctl_ssh_config" pcr-self hostname 2>&1); hasnt "a jump to the server's own sshd port is refused" "$out" "fake-ps"
 out=$(ssh "${C[@]}" -o ExitOnForwardFailure=yes -N -R 127.0.0.1:24999:127.0.0.1:22 "$U_CTL@$HOST" 2>&1 | tail -1); has "the controller cannot open a reverse forward" "$out" "orward"
 
-echo "=== 7b. the live test (bin/live-test.sh) and its watcher, against the stand-in"
-export PCR_LIVE_STANDIN=1 PCR_LIVE_REMOTE_TMP=/tmp PCR_PC=$PCBIN PCR_LIVE_LOG=$T/live.log
+echo "=== 7b. the live test (bin/live-test.sh) and its watcher, against the stand-in (now with RustDesk registered)"
+export PCR_LIVE_MIN_GAP=0
+out=$(python3 "$RDPROTO" online "$RDH:$RDP" "$RID"); has "the keep-alive holds the synthetic RustDesk ID online (a real client re-registers every few seconds)" "$out" "$RID online"
 out=$(bash "$HERE/bin/live-test.sh" pcr-selftest 2>&1); lrc=$?
 has "live-test.sh: every step passes on the stand-in" "$out" "0 failed"
-[ "$lrc" = 0 ] && ok "live-test.sh exit code 0" || bad "live-test.sh exit code" "($lrc)"
+[ "$lrc" = 0 ] && ok "live-test.sh exit code 0 (complete: RustDesk was tested too)" || bad "live-test.sh exit code" "($lrc)"
 has "live-test.sh: the controller jump and the file transfer ran" "$out" "put then get: the same 200000 bytes"
+has "live-test.sh: the RustDesk step ran (not skipped)" "$out" "is online in our hbbs"
 hasnt "live-test.sh: no temporary controller is left behind" "$($PC ctl)" "selftest-live"
-mkdir -p "$T/liveout"
-PCR_LIVE_OUT=$T/liveout PCR_LIVE_TARGET=pcr-selftest bash "$HERE/bin/live-test-watch.sh"
-has "live-test-watch.sh: tunnel up ⇒ ran the test once and recorded the result" "$(cat "$T/liveout/live-test.done" 2>/dev/null)" "PASS"
-before=$(wc -l < "$T/live.log"); PCR_LIVE_OUT=$T/liveout PCR_LIVE_TARGET=pcr-selftest bash "$HERE/bin/live-test-watch.sh"
+bash "$HERE/bin/live-test-watch.sh"
+has "live-test-watch.sh: RustDesk appeared since the partial run => it ran the test again and recorded PASS" "$(cat "$T/liveout/live-test.done" 2>/dev/null)" "PASS"
+before=$(wc -l < "$T/live.log"); bash "$HERE/bin/live-test-watch.sh"
 [ "$(wc -l < "$T/live.log")" = "$before" ] && ok "live-test-watch.sh: once done it does nothing more" || bad "live-test-watch.sh runs only once" ""
-unset PCR_LIVE_STANDIN PCR_LIVE_REMOTE_TMP PCR_PC PCR_LIVE_LOG
+unset PCR_LIVE_STANDIN PCR_LIVE_REMOTE_TMP PCR_PC PCR_LIVE_LOG PCR_LIVE_OUT PCR_LIVE_TARGET PCR_LIVE_MIN_GAP
 
 echo "=== 8. refusals"
 out=$(ssh "${O[@]}" "$U_ENR@$HOST" 'id; cat /etc/shadow'); has "invite key: any other request is refused" "$out" '"ok": false'
@@ -223,6 +245,7 @@ ssh-keygen -q -t ed25519 -N "" -f "$T/hostkey2"; sed -i "s#HostKey $T/hostkey\$#
 out=$($PC pcr-selftest run x 2>&1); has "pinned host key: a different key is refused" "$out" "HOST IDENTIFICATION"
 
 echo "=== 9. clean-up"
+kill "$KA" 2>/dev/null; KA=""
 $PC ctl-remove "$CTLID" --no-push | head -1
 $PC remove pcr-selftest
 sleep 3

@@ -25,6 +25,16 @@ echo.
 pause
 exit /b 0
 #<PS1>
+# ======================================================================================================
+# بخشِ PowerShell ِ PC-Remote-Setup (از اینجا به بعد فقط PowerShell می‌خواند؛ بخشِ بالا فقط یک پوستهٔ .bat است).
+# کارش: دسترسیِ مدیرِ سرور به همین کامپیوتر؛ خطِ فرمان (SSH روی تونلِ رمزشده)، تصویرِ گرافیکی (RustDesk که فقط به سرورِ مالک وصل
+# است) و «حالتِ IP ثابت» (اختیاری، پیش‌فرض خاموش).
+# ورودی: PCR_SELF (مسیرِ همین فایل) و PCR_ARGS (setup / remove / panel / guide / direct ... / dryrun / silent) از بخشِ .bat.
+# خروجی: کدِ خروج + خطِ «PCR-RESULT: ...». اثرِ جانبی (جز در dryrun): سرویس‌ها، کارِ زمان‌بندی‌شده، قاعدهٔ فایروال، کلیدها و
+# پوشهٔ ProgramData\PCRemote، RustDesk.
+# هر تغییر از توابعِ آگاه از dryrun می‌گذرد (W-Text, W-Bytes, Mk-Dir, Rm-It, Svc, Fw-Rule ...) تا «dryrun» فقط چاپ کند.
+# ======================================================================================================
+# --- مقدارهایی که هنگامِ ساختنِ فایل پر شده‌اند (`pc invite`): سرور، پورت، کلیدِ دعوت، RustDesk ...
 $HostName = '@@HOST@@'
 $EnrollUser = '@@ENROLL_USER@@'
 $SshPort = @@SSH_PORT@@
@@ -38,6 +48,11 @@ $RdKey = '@@RD_KEY@@'
 $RdExe = '@@RD_EXE@@'
 $RdSha = '@@RD_SHA256@@'
 $RdVer = '@@RD_VERSION@@'
+# api-server: خالی بگذاریم RustDesk نشانیِ «حدسی» http://سرورِ-ما:21114 را می‌سازد و بعد از هر اتصال sysinfo/audit به آن می‌فرستد (پورت بسته است:
+# فقط خطای تکراری + تلاشِ بیهودهٔ TCP-proxy از راهِ hbbs). کلاینتِ ۱٫۵٫۳ برای نشانیِ «عمومی» (*.rustdesk.com) نبض/sysinfo/audit را اصلاً نمی‌فرستد
+# (src/common.rs: heartbeat_url / get_audit_server وقتی is_public) و تلاشِ TCP-proxy هم فقط برای نشانیِ غیرعمومی است؛ پس همان پیش‌فرضِ خودِ RustDesk
+# را می‌گذاریم: چیزی گزارش نمی‌شود و به جایی هم وصل نمی‌شود (ورود به حسابِ RustDesk را هم کسی در این کامپیوترها نمی‌زند).
+$RdApi = 'https://admin.rustdesk.com'
 $Root = Join-Path $env:ProgramData 'PCRemote'
 $TaskPath = '\PCRemote\'
 $TaskName = 'PC Remote tunnel'
@@ -54,7 +69,7 @@ $FwSsh = 'PCRemote-Direct-SSH'
 $FwRd = 'PCRemote-Direct-RustDesk'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
-# ---- the command line: «setup silent user=NAME», «direct ssh=2222 rd=21118», «dryrun» ... (PCR_ARGS comes from the .bat part)
+# ---- خطِ فرمان: «setup silent user=NAME»، «direct ssh=2222 rd=21118»، «dryrun» ... (PCR_ARGS را بخشِ .bat می‌دهد)
 $Tokens = @("$env:PCR_ARGS".Trim() -split '\s+' | Where-Object { $_ })
 $DryRun = ($Tokens -contains 'dryrun')
 $Silent = ($Tokens -contains 'silent')
@@ -63,7 +78,7 @@ foreach ($t in $Tokens) { if ($t -match '^([a-z-]+)=(.*)$') { $Opt[$Matches[1]] 
 $Cmd = $Tokens | Where-Object { $_ -notmatch '=' -and $_ -ne 'dryrun' -and $_ -ne 'silent' -and $_ -ne 'off' } | Select-Object -First 1
 $DirectOff = ($Tokens -contains 'off')
 
-# The guide/interface (a Persian HTML page; the console garbles Persian, a page does not).
+# راهنما/رابط: یک صفحهٔ HTML ِ فارسی (کنسول فارسی را خراب نشان می‌دهد، صفحه نه). جاگذارهای @@..@@ ِ آن را Write-GuideFile پر می‌کند.
 $GuideTemplate = @'
 <!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>راهنمای PC Remote</title>
@@ -104,36 +119,44 @@ ol{margin:4px 0 0;padding-inline-start:20px}
 </div></body></html>
 '@
 
+# چاپِ یک پیام روی کنسول.
 function Say($m) { Write-Host $m }
 
+# متنِ ساده را برای گذاشتن در HTML امن می‌کند (& < > ← نهادِ HTML).
 function Esc($s) { return ([string]$s).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;') }
 
-# ---------------------------------------------------------------- dry-run aware helpers (every change goes through these) -----
+# ---------------------------------------------------------------- کمکی‌های آگاه از dryrun (هر تغییر از این‌ها می‌گذرد) -----
+# در حالتِ dryrun: کاری را که «انجام می‌شد» چاپ می‌کند.
 function Dry($what) { Say ('[dry-run] ' + $what) }
 
+# یک فایلِ متنی می‌نویسد (در dryrun فقط می‌گوید می‌نوشت). ورودی: مسیر، متن، کدگذاری.
 function W-Text($path, $text, $enc) {
-    # writes a text file (or, in dry-run, only says so)
+    # (در dryrun فقط می‌گوید: مسیر و اندازه)
     if ($DryRun) { Dry ('write ' + $path + ' (' + ([string]$text).Length + ' chars)'); return }
     [IO.File]::WriteAllText($path, $text, $enc)
 }
 
+# یک فایلِ دودویی می‌نویسد (در dryrun فقط می‌گوید). ورودی: مسیر، بایت‌ها.
 function W-Bytes($path, $bytes) {
     if ($DryRun) { Dry ('write ' + $path + ' (' + $bytes.Length + ' bytes)'); return }
     [IO.File]::WriteAllBytes($path, $bytes)
 }
 
+# پوشه می‌سازد (اگر هست هیچ نمی‌کند؛ در dryrun فقط می‌گوید).
 function Mk-Dir($path) {
     if ($DryRun) { Dry ('create folder ' + $path); return }
     New-Item -ItemType Directory -Force -Path $path | Out-Null
 }
 
+# یک فایل یا پوشه را پاک می‌کند (بی‌خطا اگر نبود؛ در dryrun فقط می‌گوید).
 function Rm-It($path) {
     if ($DryRun) { Dry ('delete ' + $path); return }
     Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# یک سرویسِ ویندوز را Start / Stop / Restart / Auto / Manual می‌کند (در dryrun فقط چاپ).
 function Svc($action, $name) {
-    # Start | Stop | Restart | Auto | Manual a Windows service
+    # $action یکی از: Start | Stop | Restart | Auto | Manual
     if ($DryRun) { Dry ($action + ' service ' + $name); return }
     switch ($action) {
         'Start'   { Start-Service $name -ErrorAction SilentlyContinue }
@@ -144,8 +167,9 @@ function Svc($action, $name) {
     }
 }
 
+# قاعدهٔ فایروالِ ورودیِ TCP فقط برای «یک» پورت می‌سازد؛ اختیاری فقط از نشانی‌های داده‌شده (فهرستِ ویرگولی). در dryrun فقط چاپ.
 function Fw-Rule($name, $display, $port, $from) {
-    # an inbound TCP allow rule for ONE port, optionally only from the given addresses (comma list)
+    # قاعدهٔ ورودیِ TCP برای «یک» پورت؛ $from (ویرگولی) اگر داده شود فقط از همان نشانی‌ها
     if ($DryRun) { Dry ('firewall rule ' + $name + ': inbound TCP ' + $port + $(if ($from) { ' only from ' + $from } else { ' from anywhere' })); return }
     Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
     $p = @{ Name = $name; DisplayName = $display; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = $port; Action = 'Allow'; Profile = 'Any' }
@@ -153,26 +177,30 @@ function Fw-Rule($name, $display, $port, $from) {
     New-NetFirewallRule @p | Out-Null
 }
 
+# یک قاعدهٔ فایروال را برمی‌دارد (در dryrun فقط چاپ).
 function Fw-Remove($name) {
     if ($DryRun) { Dry ('remove firewall rule ' + $name); return }
     Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
 }
 
+# اطلاعاتِ ثبتِ این کامپیوتر روی سرور (node.json: نام، پورت، کاربر) یا $null اگر هنوز ثبت نشده.
 function Node-Info {
     $p = Join-Path $Root 'node.json'
     if (Test-Path -LiteralPath $p) { try { return (Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {} }
     return $null
 }
 
+# آنچه این کامپیوتر دربارهٔ RustDesk ِ خودش می‌داند (rd.json: id, password, version, installed_by_us) یا $null.
 function Rd-Info {
-    # what this computer knows about its own RustDesk: {id, password, version, installed_by_us}
+    # فیلدها: id، password، version، installed_by_us (آیا خودِ این برنامه RustDesk را نصب کرده)
     $p = Join-Path $Root 'rd.json'
     if (Test-Path -LiteralPath $p) { try { return (Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {} }
     return $null
 }
 
+# انتخاب‌های «IP ثابت» که با اجرای دوباره می‌مانند (settings.json) ← {direct_ssh, direct_rd, allow_from}.
 function Get-Settings {
-    # the fixed-IP choices that survive a re-run: {direct_ssh, direct_rd, allow_from}
+    # پیش‌فرض: همه خاموش (۰)
     $s = @{ direct_ssh = 0; direct_rd = 0; allow_from = '' }
     $p = Join-Path $Root 'settings.json'
     if (Test-Path -LiteralPath $p) {
@@ -181,10 +209,12 @@ function Get-Settings {
     return $s
 }
 
+# انتخاب‌های «IP ثابت» را در settings.json می‌نویسد. ورودی: همان hashtable ِ Get-Settings.
 function Save-Settings($s) {
     W-Text (Join-Path $Root 'settings.json') ($s | ConvertTo-Json -Compress) $Utf8
 }
 
+# سلامتِ محلی: sshd روشن است؟ کارِ زمان‌بندی‌شدهٔ تونل هست؟ سرویسِ RustDesk روشن است؟ ← hashtable ِ بولی.
 function Local-Health {
     $svc = Get-Service sshd -ErrorAction SilentlyContinue
     $task = $null
@@ -193,8 +223,9 @@ function Local-Health {
     return @{ sshd = ($svc -and $svc.Status -eq 'Running'); tunnel = [bool]$task; rustdesk = ($rd -and $rd.Status -eq 'Running') }
 }
 
+# یک خط برای راهنما: حالتِ IP ثابت همین الان چیست (خاموش، یا روشن با پورت‌ها و نشانی‌های مجاز).
 function Direct-Text {
-    # one line for the guide: what the fixed-IP mode is right now
+    # (متن‌ها فارسی‌اند چون در راهنمای HTML می‌آیند)
     $s = Get-Settings
     if (-not $s.direct_ssh -and -not $s.direct_rd) { return 'خاموش. (تنها راهِ ورود، تونلِ رمزشده به سرور است؛ برای IP ثابت: PC-Remote-Setup.bat direct ssh=2222 rd=21118)' }
     $t = @()
@@ -204,6 +235,7 @@ function Direct-Text {
     return ('روشن: ' + ($t -join ' و ') + $f)
 }
 
+# صفحهٔ HTML ِ راهنما را می‌نویسد (وضعیت، شناسه، RustDesk، IP ثابت، عیب‌یابی) و مسیرِ نسخه‌ای را برمی‌گرداند که مرورگر باز می‌کند.
 function Write-GuideFile($status, $name, $errMsg) {
     if (-not $name) { $ni = Node-Info; if ($ni) { $name = $ni.name } }
     if (-not $name) { $name = '(not registered yet)' }
@@ -230,18 +262,20 @@ function Write-GuideFile($status, $name, $errMsg) {
     $guide = Join-Path $Root 'guide.html'
     if ($DryRun) { Dry ('write the guide page ' + $guide + ' and the public copy'); return $guide }
     try { [IO.File]::WriteAllText($guide, $html, $Utf8) } catch { $guide = $null }
-    # C:\ProgramData\PCRemote is locked to admins, so the user's browser can't open guide.html there (2026-11-11 «باز نمیشد»).
-    # The copy on the Public Desktop is readable by everyone — return THAT so Open-Guide shows a page the browser can open.
+    # پوشهٔ C:\ProgramData\PCRemote فقط برای مدیرهاست و مرورگرِ کاربر guide.html را آنجا باز نمی‌کند (۲۰۲۶-۱۱-۱۱ «باز نمیشد»).
+    # نسخهٔ روی دسکتاپِ عمومی را همه می‌خوانند؛ همان را برمی‌گردانیم تا Open-Guide صفحه‌ای نشان دهد که مرورگر بتواند باز کند.
     $public = Join-Path $env:PUBLIC 'Desktop\PC Remote - Guide.html'
     try { [IO.File]::WriteAllText($public, $html, $Utf8); return $public } catch {}
     return $guide
 }
 
+# راهنما را می‌سازد و در مرورگر باز می‌کند (در dryrun/silent باز نمی‌کند).
 function Open-Guide($status, $name, $errMsg) {
     $g = Write-GuideFile $status $name $errMsg
     if ($g -and -not $DryRun -and -not $Silent) { try { Start-Process $g } catch {} }
 }
 
+# کارِ زمان‌بندی‌شدهٔ تونل را روشن/خاموش می‌کند (با روشن شدنِ ویندوز وصل شود یا نه). برمی‌گرداند موفقیت.
 function Set-AutoStart($on) {
     try {
         if ($on) {
@@ -254,6 +288,7 @@ function Set-AutoStart($on) {
     } catch { return $false }
 }
 
+# پوشهٔ «PC Remote» را روی دسکتاپِ عمومی می‌سازد (نسخهٔ این فایل، PC Remote.bat، راهنما، متنِ راهنما) و مسیرش را برمی‌گرداند.
 function Build-Folder {
     $dir = Join-Path $env:PUBLIC 'Desktop\PC Remote'
     if ($DryRun) { Dry ('build the folder ' + $dir + ' (setup copy, PC Remote.bat, guide, readme)'); return $dir }
@@ -275,6 +310,7 @@ start "" "%~dp0PC-Remote-Setup.bat" panel
     return $dir
 }
 
+# ابزارِ پنل: یک برچسبِ متنی روی فرم می‌گذارد (جایگاه، اندازهٔ قلم، پررنگ، رنگ) و برمی‌گرداند.
 function PL($form, $text, $x, $y, $w, $size, $bold, $color) {
     $l = New-Object Windows.Forms.Label
     $l.Text = $text
@@ -286,6 +322,7 @@ function PL($form, $text, $x, $y, $w, $size, $bold, $color) {
     return $l
 }
 
+# ابزارِ پنل: یک دکمهٔ تیره روی فرم می‌گذارد و رویدادِ کلیک را به $cb وصل می‌کند.
 function PB($form, $text, $x, $y, $w, $cb) {
     $b = New-Object Windows.Forms.Button
     $b.Text = $text
@@ -299,6 +336,7 @@ function PB($form, $text, $x, $y, $w, $cb) {
     return $b
 }
 
+# پنجرهٔ کنترلِ فارسی (راست‌به‌چپ، تیره): وضعیت، وصل/قطعِ تونل، شروعِ خودکار، حالتِ IP ثابت، حذفِ کامل. در dryrun/silent فقط می‌گوید.
 function Show-Panel {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -411,11 +449,13 @@ function Show-Panel {
     return 0
 }
 
+# آیا این اجرا با دسترسیِ Administrator است؟
 function Is-Admin {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# مسیرِ یک برنامهٔ OpenSSH (ssh.exe, ssh-keygen.exe, sshd.exe) را پیدا می‌کند؛ نبود ⇒ $null.
 function Find-Tool($name) {
     foreach ($d in @((Join-Path $env:SystemRoot 'System32\OpenSSH'), (Join-Path $env:ProgramFiles 'OpenSSH'))) {
         $p = Join-Path $d $name
@@ -426,12 +466,13 @@ function Find-Tool($name) {
     return $null
 }
 
+# دسترسیِ یک فایل/پوشه را فقط به Administrators و SYSTEM محدود می‌کند (برای کلیدها). در dryrun فقط چاپ.
 function Lock-Down($path) {
-    # Owner = Administrators; the DACL holds ONLY Administrators + SYSTEM (no inheritance, nothing else).
-    # Windows-OpenSSH runs the tunnel as SYSTEM and refuses a private key («UNPROTECTED PRIVATE KEY FILE / are too open»)
-    # if any other account appears in its ACL. ssh-keygen gives the user who runs setup an explicit (M) entry on the new
-    # key, and /grant:r alone keeps that entry - the 11/12 fix set the owner but left it, so the tunnel still failed.
-    # Hence: owner first, then /reset (drops every explicit entry), grant the two, then drop the inherited ones.
+    # مالک = Administrators؛ DACL فقط Administrators + SYSTEM را دارد (بدونِ ارث‌بری، هیچ‌چیزِ دیگر).
+    # OpenSSH ِ ویندوز تونل را با SYSTEM اجرا می‌کند و کلیدِ خصوصی را رد می‌کند («UNPROTECTED PRIVATE KEY FILE / are too open»)
+    # اگر حسابِ دیگری در ACL ِ آن باشد. ssh-keygen به کاربری که راه‌اندازی را اجرا می‌کند یک ورودیِ صریحِ (M) روی کلیدِ تازه می‌دهد
+    # و /grant:r تنها آن ورودی را نگه می‌دارد؛ اصلاحِ ۱۱/۱۲ مالک را گذاشت ولی آن را نگه داشت و تونل باز هم شکست می‌خورد.
+    # پس: اول مالک، بعد /reset (هر ورودیِ صریح می‌رود)، دو حسابِ مجاز را بده، و ارثی‌ها را بردار.
     if ($DryRun) { Dry ('lock down ' + $path + ' (owner Administrators; only Administrators + SYSTEM)'); return }
     $null = & icacls.exe $path /setowner '*S-1-5-32-544'
     $null = & icacls.exe $path /reset
@@ -447,8 +488,9 @@ function Lock-Down($path) {
     if ($bad.Count -gt 0) { Say ('[!] permissions of ' + $path + ' still list: ' + ($bad -join ', ')) }
 }
 
+# یک برنامهٔ کنسولی را اجرا می‌کند و {Code, Out, Err} برمی‌گرداند (ورودیِ اختیاری از فایل). در dryrun فقط چاپ و نتیجهٔ ساختگی.
 function Run-Native($exe, $argLine, $stdinFile) {
-    # Start-Process + files: binary-safe and no PowerShell 5.1 stderr surprises
+    # Start-Process + فایل: برای داده‌ٔ دودویی امن است و دردسرِ stderr ِ PowerShell 5.1 را ندارد
     if ($DryRun) { Dry ('run ' + $exe + ' ' + ($argLine -replace '--password "[^"]*"', '--password "***"')); return @{ Code = 0; Out = ''; Err = '' } }
     $out = Join-Path $Root ('run-' + [guid]::NewGuid().ToString('N') + '.out')
     $err = $out + '.err'
@@ -463,8 +505,9 @@ function Run-Native($exe, $argLine, $stdinFile) {
     return @{ Code = $proc.ExitCode; Out = $o; Err = $e }
 }
 
+# کلیدِ دعوت (که داخلِ همین فایل است) را فقط تا وقتی درخواست به سرور لازم است روی دیسک می‌گذارد/برمی‌دارد. برمی‌گرداند آیا الان ساخته شد.
 function Use-InviteKey($on) {
-    # the invitation key (inside this file) is on disk only while a request to the server needs it; Lock-Down = Administrators + SYSTEM only
+    # کلیدِ دعوت فقط تا وقتی درخواستی به سرور لازم دارد روی دیسک است؛ Lock-Down = فقط Administrators + SYSTEM
     $ek = Join-Path $Root 'enroll_key'
     if ($on) {
         if (Test-Path -LiteralPath $ek) { return $false }
@@ -475,13 +518,15 @@ function Use-InviteKey($on) {
     Rm-It $ek
 }
 
+# آرگومان‌های ssh برای یک درخواستِ ثبت‌نام به سرور (کلیدِ دعوت، known_hosts ِ سنجاق‌شده، کاربرِ pcenroll).
 function Ssh-Args($request) {
     return ('-i "{0}" -p {4} -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={1}" {5}@{2} {3}' -f `
             (Join-Path $Root 'enroll_key'), (Join-Path $Root 'known_hosts'), $HostName, $request, $SshPort, $EnrollUser)
 }
 
+# در dryrun: جوابِ ساختگیِ سرور تا همهٔ مرحله‌ها قابلِ پیمایش باشند.
 function Dry-Reply($request) {
-    # a made-up answer so the dry-run can walk through every step
+    # (فقط برای dryrun)
     switch ($request) {
         'enroll' { return [pscustomobject]@{ ok = $true; name = 'dryrun-pc'; port = 22399; host = $HostName; tunnel_user = 'pcremote';
                    admin_pubkey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN';
@@ -493,6 +538,7 @@ function Dry-Reply($request) {
     }
 }
 
+# یک درخواستِ JSON (enroll / check / gui / direct) را از راهِ ssh به سرور می‌فرستد و جوابِ JSON را برمی‌گرداند. در dryrun جوابِ ساختگی.
 function Ask-Server($request, $body) {
     if ($DryRun) {
         $shown = ($body | ConvertTo-Json -Compress) -replace '"(tunnel_pubkey|rd_password)":"[^"]*"', '"$1":"..."'
@@ -511,8 +557,9 @@ function Ask-Server($request, $body) {
     return ($line | ConvertFrom-Json)
 }
 
+# یک فایلِ دودویی (openssh-zip / rustdesk-exe) را از همان کانالِ SSH می‌گیرد و در $dest می‌ریزد. در dryrun فقط چاپ.
 function Fetch-FromServer($request, $dest) {
-    # a binary file over the same SSH channel (stdout -> file)
+    # خروجیِ ssh (stdout) مستقیم در فایل ریخته می‌شود
     $ssh = Find-Tool 'ssh.exe'
     if (-not $ssh) { throw 'this Windows has no ssh.exe (OpenSSH client): Settings > Apps > Optional features > add "OpenSSH Client"' }
     if ($DryRun) { Dry ('fetch ' + $request + ' from the server into ' + $dest); return }
@@ -521,6 +568,7 @@ function Fetch-FromServer($request, $dest) {
     finally { Remove-Item -LiteralPath ($dest + '.err') -Force -ErrorAction SilentlyContinue; if ($madeKey) { Use-InviteKey $false } }
 }
 
+# مرحلهٔ ۱/۸: سرور OpenSSH نصب باشد (ویژگیِ ویندوز، یا بستهٔ گرفته‌شده از سرور با SHA-256 ِ سنجیده)؛ سرویس خودکار و روشن شود.
 function Ensure-Sshd {
     if (Get-Service sshd -ErrorAction SilentlyContinue) {
         Say '[1/8] OpenSSH server: already installed'
@@ -555,9 +603,10 @@ function Ensure-Sshd {
     if (-not (Test-Path -LiteralPath $SshdConfig)) { throw "sshd did not write $SshdConfig" }
 }
 
+# متنِ تازهٔ sshd_config: بلوکِ ما (فقط 127.0.0.1، فقط کلید) اول می‌آید و ListenAddress های قدیمی کامنت می‌شوند؛ بلوکِ قبلیِ خودمان برداشته می‌شود (تکرارپذیر).
 function Configured-Text($lines, $directPort) {
-    # our block goes first (sshd uses the first value of a keyword); the old ListenAddress lines are commented out.
-    # $directPort > 0: the fixed-IP mode, an extra «ListenAddress 0.0.0.0:PORT» (keys only stays in force: no passwords)
+    # بلوکِ ما اول می‌آید (sshd اولین مقدارِ هر کلیدواژه را می‌گیرد)؛ خط‌های ListenAddress ِ قدیمی کامنت می‌شوند.
+    # $directPort > 0: حالتِ IP ثابت، یک «ListenAddress 0.0.0.0:PORT» اضافه (فقط-کلید همچنان برقرار است: بدونِ رمز)
     $keep = New-Object System.Collections.Generic.List[string]
     $skip = $false
     foreach ($ln in $lines) {
@@ -567,13 +616,14 @@ function Configured-Text($lines, $directPort) {
         if ($t -match '^(?i)listenaddress\s') { $ln = '#PCR# ' + $ln }
         $keep.Add($ln)
     }
-    while ($keep.Count -gt 0 -and -not $keep[$keep.Count - 1].Trim()) { $keep.RemoveAt($keep.Count - 1) }   # no blank line piles up at each run
+    while ($keep.Count -gt 0 -and -not $keep[$keep.Count - 1].Trim()) { $keep.RemoveAt($keep.Count - 1) }   # با هر اجرا خطِ خالیِ تازه روی هم نمی‌ماند
     $block = @($BlockBegin, 'ListenAddress 127.0.0.1')
     if ($directPort -gt 0) { $block += ('ListenAddress 0.0.0.0:' + $directPort) }
     $block += @('PasswordAuthentication no', 'PubkeyAuthentication yes', 'PermitEmptyPasswords no', 'KbdInteractiveAuthentication no', $BlockEnd)
     return ((@($block) + @($keep)) -join "`n") + "`n"
 }
 
+# مرحلهٔ ۲/۸: sshd_config را می‌نویسد و می‌سنجد (sshd -t)، پوستهٔ پیش‌فرض را PowerShell می‌کند، قاعدهٔ پورتِ ۲۲ را غیرفعال می‌کند و sshd را دوباره راه می‌اندازد.
 function Configure-Sshd($directPort) {
     if ($directPort -gt 0) { Say ('[2/8] OpenSSH server: 127.0.0.1 + the fixed-IP port ' + $directPort + ', keys only') }
     else { Say '[2/8] OpenSSH server: only on 127.0.0.1 of this computer, keys only' }
@@ -597,13 +647,14 @@ function Configure-Sshd($directPort) {
     New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
     New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
         -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Out-Null
-    # nothing listens outside this computer (unless the fixed-IP mode is on, which has its own rule), so the stock port-22 rule is not needed
+    # چیزی بیرونِ این کامپیوتر گوش نمی‌دهد (مگر حالتِ IP ثابت که قاعدهٔ خودش را دارد)، پس قاعدهٔ پیش‌فرضِ پورتِ ۲۲ لازم نیست
     Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule -ErrorAction SilentlyContinue
     Restart-Service sshd -Force
 }
 
+# متنِ tunnel.cmd: حلقه‌ای که ssh -N -R را دائم بالا نگه می‌دارد (لاگِ چرخشی، ۱۶ ثانیه صبر بینِ تلاش‌ها).
 function Tunnel-Cmd($ssh, $info) {
-    # `ping` instead of `timeout`: timeout.exe needs a console and the SYSTEM task has none
+    # به‌جای `timeout` از `ping` استفاده شده: timeout.exe کنسول می‌خواهد و کارِ SYSTEM کنسول ندارد
     $lines = @(
         '@echo off',
         'rem PC Remote tunnel - written by PC-Remote-Setup.bat; run by the task \PCRemote\PC Remote tunnel (SYSTEM)',
@@ -619,9 +670,10 @@ function Tunnel-Cmd($ssh, $info) {
     return ($lines -join "`r`n") + "`r`n"
 }
 
-# ---------------------------------------------------------------- RustDesk (graphical remote) ------------------------------------
+# ---------------------------------------------------------------- RustDesk (تصویرِ گرافیکی) ------------------------------------
+# رمزِ دائمیِ تصادفیِ RustDesk (۱۶ نویسه، بدونِ نویسه‌های شبیه هم) با مولدِ امنِ ویندوز.
 function New-RdPassword {
-    # a random permanent password, 16 characters (no look-alikes); only this computer and the server ever see it
+    # فقط همین کامپیوتر و سرور آن را می‌بینند
     $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
     $bytes = New-Object byte[] 16
     $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider
@@ -630,23 +682,25 @@ function New-RdPassword {
     return (-join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] }))
 }
 
+# متنِ RustDesk2.toml: فقط سرورِ ما (ID/relay/key)، دسترسیِ بی‌حضور فقط با رمزِ دائمی، بدونِ کشفِ شبکهٔ محلی؛ دسترسیِ مستقیمِ IP فقط اگر خواسته شده.
 function Rd-Toml($directRdPort) {
-    # RustDesk2.toml: OUR server only (ID server, relay, key), unattended access with the permanent password only, no LAN discovery;
-    # direct-IP access (fixed-IP mode) only when asked. Same keys the client itself writes (checked with the portable client).
+    # RustDesk2.toml: فقط سرورِ ما (سرورِ ID، relay، کلید)، دسترسیِ بی‌حضور فقط با رمزِ دائمی، بدونِ کشفِ شبکهٔ محلی؛
+    # دسترسیِ مستقیمِ IP (حالتِ IP ثابت) فقط وقتی خواسته شود. کلیدها همان‌هایی‌اند که خودِ کلاینت می‌نویسد (با کلاینتِ قابل‌حمل سنجیده شد).
     $dir = $(if ($directRdPort -gt 0) { 'Y' } else { 'N' })
     $lines = @(
         ("rendezvous_server = '{0}:{1}'" -f $RdHost, $RdPort), 'nat_type = 1', 'serial = 0', '', '[options]',
         ("custom-rendezvous-server = '{0}:{1}'" -f $RdHost, $RdPort),
         ("relay-server = '{0}:{1}'" -f $RdHost, $RdRelay),
-        ("key = '{0}'" -f $RdKey), "api-server = ''",
+        ("key = '{0}'" -f $RdKey), ("api-server = '{0}'" -f $RdApi),
         "approve-mode = 'password'", "verification-method = 'use-permanent-password'", "enable-lan-discovery = 'N'",
         ("direct-server = '{0}'" -f $dir))
     if ($directRdPort -gt 0) { $lines += ("direct-access-port = '{0}'" -f $directRdPort) }
     return (($lines -join "`n") + "`n")
 }
 
+# پوشه‌هایی که RustDesk در آن‌ها RustDesk2.toml را می‌خواند: حساب‌های سرویس (پیش از ورودِ کاربر) و کاربرِ این کامپیوتر.
 function Rd-ConfigDirs($winUser) {
-    # where RustDesk reads RustDesk2.toml: the service accounts (before anyone logs in) and the person who uses this PC
+    # (حساب‌های سرویس پیش از ورودِ هر کاربر مهم‌اند؛ کاربرِ این کامپیوتر هم برای وقتی که پنجرهٔ RustDesk باز می‌شود)
     $d = @('C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config',
            (Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Roaming\RustDesk\config'))
     $uhome = Join-Path (Split-Path $env:PUBLIC) $winUser
@@ -654,6 +708,7 @@ function Rd-ConfigDirs($winUser) {
     return $d
 }
 
+# RustDesk2.toml را در همهٔ پوشه‌های لازم می‌نویسد (نسخهٔ قبلی یک بار به .before-pc-remote پشتیبان می‌شود).
 function Write-RdConfig($winUser, $directRdPort) {
     $text = Rd-Toml $directRdPort
     foreach ($dir in (Rd-ConfigDirs $winUser)) {
@@ -666,16 +721,18 @@ function Write-RdConfig($winUser, $directRdPort) {
     }
 }
 
+# رشتهٔ «rustdesk.exe --config ...»: JSON ِ {host,key,api,relay} ← base64 ← وارونه (علاوه بر فایل، برای اطمینان).
 function Rd-ConfigString {
-    # the string «rustdesk.exe --config ...» understands: JSON {host,key,api,relay}, base64, reversed (belt and braces next to the file)
-    $j = ('{{"host":"{0}:{1}","key":"{2}","api":"","relay":"{0}:{3}"}}' -f $RdHost, $RdPort, $RdKey, $RdRelay)
+    # (کمربند و بند‌ِ کنارِ فایل؛ قالب را خودِ RustDesk تعیین کرده)
+    $j = ('{{"host":"{0}:{1}","key":"{2}","api":"{4}","relay":"{0}:{3}"}}' -f $RdHost, $RdPort, $RdKey, $RdRelay, $RdApi)
     $b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
     $a = $b.ToCharArray(); [Array]::Reverse($a)
     return (-join $a)
 }
 
+# اگر RustDesk نیست، نسخهٔ سنجاق‌شده را از سرورِ خودمان (کانالِ SSH، SHA-256 ِ سنجیده) می‌گیرد و بی‌صدا نصب می‌کند. برمی‌گرداند آیا الان نصب شد.
 function Ensure-RustDesk {
-    # installs the pinned client (fetched from OUR server over the SSH channel, SHA-256 checked) unless it is already there
+    # اگر از قبل نصب باشد دست نمی‌زند (نگه داشته می‌شود)
     if (Test-Path -LiteralPath $RdPath) { Say '    RustDesk: already installed (kept)'; return $false }
     Say ('    RustDesk ' + $RdVer + ': fetching the installer from the server ...')
     $exe = Join-Path $Root $RdExe
@@ -694,8 +751,9 @@ function Ensure-RustDesk {
     return $true
 }
 
+# شناسه‌ای که RustDesk به این کامپیوتر داده (rustdesk.exe --get-id)؛ تا بالا آمدنِ سرویس چند بار تلاش می‌کند. نشد ⇒ $null.
 function Get-RdId {
-    # the ID RustDesk gave this computer (rustdesk.exe --get-id; it needs the service/server to be up, so it retries)
+    # (به سرویس/سرور نیاز دارد؛ برای همین تکرار می‌کند)
     if ($DryRun) { Dry ($RdPath + ' --get-id (retries up to 60 s)'); return '123456789' }
     for ($i = 0; $i -lt 30; $i++) {
         $r = Run-Native $RdPath '--get-id' $null
@@ -706,8 +764,9 @@ function Get-RdId {
     return $null
 }
 
+# مرحلهٔ ۷/۸: نصب، اشاره به سرورِ ما، رمزِ دائمی، حالتِ سرویس، و گزارشِ شناسه+رمز به سرور. برمی‌گرداند آیا سرور آن را آنلاین دید.
 function Setup-RustDesk($winUser, $hostKeyLine, $compName) {
-    # [7/8]: install, point at our server + key, unattended permanent password, service mode, tell the server the ID + password
+    # [7/8]: نصب، اشاره به سرور و کلیدِ ما، رمزِ دائمیِ بی‌حضور، حالتِ سرویس، گزارشِ شناسه + رمز به سرور
     Say '[7/8] RustDesk: the graphical remote, connected only to our own server'
     if (-not $RdKey) { Say '    (the server had no RustDesk key when this file was made: skipping the graphical part)'; return $false }
     $set = Get-Settings
@@ -717,10 +776,10 @@ function Setup-RustDesk($winUser, $hostKeyLine, $compName) {
     Svc 'Auto' $RdService
     Svc 'Start' $RdService
     if (-not $DryRun) { Start-Sleep -Seconds 4 }
-    $null = Run-Native $RdPath ('--config "{0}"' -f (Rd-ConfigString)) $null      # same settings again, through RustDesk's own command (harmless if redundant)
+    $null = Run-Native $RdPath ('--config "{0}"' -f (Rd-ConfigString)) $null      # همان تنظیمات دوباره، با فرمانِ خودِ RustDesk (اگر زائد باشد بی‌ضرر است)
     $ri = Rd-Info
     $pw = $(if ($ri -and $ri.password) { [string]$ri.password } else { New-RdPassword })
-    # `--password` talks to the running service over IPC and says «Done!» only then; right after the install it may need a few tries
+    # `--password` با سرویسِ در حالِ اجرا از راهِ IPC حرف می‌زند و فقط آن‌وقت «Done!» می‌گوید؛ درست بعد از نصب شاید چند بار لازم شود
     $pwDone = $false
     for ($i = 0; $i -lt 10 -and -not $pwDone; $i++) {
         $r = Run-Native $RdPath ('--password "{0}"' -f $pw) $null
@@ -746,10 +805,11 @@ function Setup-RustDesk($winUser, $hostKeyLine, $compName) {
     return $online
 }
 
-# ---------------------------------------------------------------- the fixed-IP mode ----------------------------------------------
+# ---------------------------------------------------------------- حالتِ IP ثابت ----------------------------------------------
+# حالتِ IP ثابت را روشن/خاموش می‌کند: sshd روی پورتِ دلخواه هم گوش دهد (فقط کلید) + قاعدهٔ فایروال فقط برای همان پورت؛ RustDesk مستقیم؛ و خبر به سرور.
 function Apply-Direct($dSsh, $dRd, $dFrom) {
-    # turns the fixed-IP mode on/off: sshd also listens on $dSsh (keys only) + a firewall rule for just that port (and only from
-    # $dFrom if given); RustDesk direct-IP access on $dRd. 0 = off. Tells the server so `pc NAME` can go direct.
+    # حالتِ IP ثابت را روشن/خاموش می‌کند: sshd روی $dSsh هم گوش می‌دهد (فقط کلید) + قاعدهٔ فایروال فقط برای همان پورت (و فقط از
+    # $dFrom اگر داده شود)؛ دسترسیِ مستقیمِ RustDesk روی $dRd. ۰ = خاموش. به سرور خبر می‌دهد تا `pc NAME` مستقیم برود.
     try {
         Save-Settings @{ direct_ssh = [int]$dSsh; direct_rd = [int]$dRd; allow_from = [string]$dFrom }
         Configure-Sshd ([int]$dSsh)
@@ -770,7 +830,7 @@ function Apply-Direct($dSsh, $dRd, $dFrom) {
                 if (-not $r.ok) { throw ('the server refused: ' + $r.message) }
                 Say ('The server will reach this computer directly at ' + $r.host + $(if ($dSsh -gt 0) { ':' + $dSsh } else { ' (fixed-IP mode is off)' }))
             } catch {
-                # the local part is done; only the notification failed (typically: the invitation inside this file has expired)
+                # بخشِ محلی انجام شد؛ فقط خبر دادن به سرور شکست خورد (معمولاً: دعوتِ داخلِ این فایل منقضی شده)
                 Say ('[!] could not tell the server: ' + $_.Exception.Message)
                 Say ('    this computer is set up; on the server run:  pc add-direct ' + $(if ($ni) { $ni.name } else { 'NAME' }) + ' auto ' + $dSsh)
             }
@@ -779,7 +839,8 @@ function Apply-Direct($dSsh, $dRd, $dFrom) {
     } catch { Say ('[!] fixed-IP mode: ' + $_.Exception.Message); return $false }
 }
 
-# ---------------------------------------------------------------- main flows -------------------------------------------------
+# ---------------------------------------------------------------- جریان‌های اصلی -------------------------------------------------
+# جریانِ اصلیِ راه‌اندازی/تعمیر (مراحلِ ۱ تا ۸): sshd، کلیدِ تونل، ثبت در سرور، کلیدهای مدیر، کارِ تونل، RustDesk، IP ثابت، راهنما. برمی‌گرداند کدِ خروج.
 function Setup {
     $ni0 = Node-Info
     $winUser = $(if ($Opt['user']) { $Opt['user'] } elseif ($env:USERNAME -like '*$' -and $ni0) { [string]$ni0.user } else { $env:USERNAME })
@@ -872,7 +933,7 @@ function Setup {
         $result = 'partial (the tunnel did not come up)'
     }
 
-    # the graphical part is independent: a failure here never breaks the command-line access above
+    # بخشِ گرافیکی مستقل است: شکستش هرگز دسترسیِ خطِ فرمانِ بالا را خراب نمی‌کند
     $rdOk = $false
     try { $rdOk = Setup-RustDesk $winUser $hostKeyLine $info.name } catch { Say ('[!] RustDesk: ' + $_.Exception.Message); $result = 'partial (RustDesk: ' + $_.Exception.Message + ')' }
     if ($tunnelOk -and -not $rdOk -and $result -eq 'ok') { $result = 'partial (RustDesk is not online yet)' }
@@ -891,6 +952,7 @@ function Setup {
     if ($tunnelOk) { return 0 } else { return 2 }
 }
 
+# برداشتنِ کاملِ همهٔ آنچه این برنامه ساخته (تونل، کار، کلیدها، قاعده‌های فایروال، پیکربندیِ RustDesk؛ RustDesk فقط اگر خودش نصب کرده). برمی‌گرداند کدِ خروج.
 function Remove-All {
     Say 'Removing PC Remote ...'
     if ($DryRun) {
@@ -931,16 +993,18 @@ function Remove-All {
     return 0
 }
 
+# --- نقطهٔ ورود: اگر Administrator نیستیم (و dryrun نیست) همین فایل را با دسترسیِ مدیر دوباره اجرا می‌کند و کدِ ۳ می‌دهد (بخشِ .bat آن را «تمام» می‌داند)
 if (-not $DryRun -and -not (Is-Admin)) {
     Say 'Asking Windows for Administrator rights ...'
     $a = "$env:PCR_ARGS".Trim()
     if ($a) { Start-Process -FilePath $env:PCR_SELF -ArgumentList $a -Verb RunAs } else { Start-Process -FilePath $env:PCR_SELF -Verb RunAs }
     exit 3
 }
+# هر خطا ⇒ استثنا ⇒ پیامِ خطا + «PCR-RESULT: fail ...» + صفحهٔ راهنمای خطا؛ کدِ خروج ۱
 $ErrorActionPreference = 'Stop'
 if ($DryRun) { Say '*** DRY RUN: nothing below is changed, every action is only printed ***' }
 try {
-    # only the last value: anything a cmdlet wrote to the pipeline inside a function must not become the exit code
+    # فقط آخرین مقدار: هر چیزی که یک cmdlet داخلِ تابع به pipeline نوشته نباید کدِ خروج شود
     if ($Cmd -eq 'remove') { $code = Remove-All | Select-Object -Last 1 }
     elseif ($Cmd -eq 'setup') { $code = Setup | Select-Object -Last 1 }
     elseif ($Cmd -eq 'panel') { $code = Show-Panel | Select-Object -Last 1 }
@@ -951,7 +1015,7 @@ try {
         else { $ps = $(if ($Opt['ssh']) { [int]$Opt['ssh'] } else { $s0.direct_ssh }); $pr = $(if ($Opt['rd']) { [int]$Opt['rd'] } else { $s0.direct_rd }); $pf = $(if ($Opt['from']) { $Opt['from'] } else { $s0.allow_from }) }
         $code = $(if (Apply-Direct $ps $pr $pf) { 0 } else { 1 })
     }
-    elseif (Test-Path -LiteralPath (Join-Path $Root 'node.json')) { $code = Show-Panel | Select-Object -Last 1 }  # already set up: open the control panel
+    elseif (Test-Path -LiteralPath (Join-Path $Root 'node.json')) { $code = Show-Panel | Select-Object -Last 1 }  # قبلاً راه‌اندازی شده: پنجرهٔ کنترل را باز کن
     else { $code = Setup | Select-Object -Last 1 }
 } catch {
     Say ''

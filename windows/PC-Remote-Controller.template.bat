@@ -8,7 +8,8 @@ rem    * [File transfer] and [One command]
 rem  First run: creates its own SSH key on THIS computer (the private key never leaves it) and registers the public part with the
 rem  server using the invitation inside this file (valid until @@EXPIRES@@; revoke it afterwards with `pc revoke`).
 rem  It needs no Administrator rights and installs nothing. State: %LOCALAPPDATA%\PCRemoteController. Remove: delete that folder.
-rem  Options: (none) = window | list | screen NAME | run NAME COMMAND | put NAME LOCAL REMOTE | get NAME REMOTE LOCAL | selftest | dryrun | shot FILE.png
+rem  Options: (none) = window | list | screen NAME | run NAME COMMAND | put NAME LOCAL REMOTE | get NAME REMOTE LOCAL | selftest [NAME] | dryrun | shot FILE.png
+rem  (a path with spaces goes in double quotes:  put NAME "C:\my files\a.txt" /tmp/a.txt)
 rem ======================================================================================================
 setlocal
 set "PCR_SELF=%~f0"
@@ -19,6 +20,15 @@ echo %PCR_ARGS% | findstr /i /b /c:"selftest" /c:"dryrun" /c:"shot" /c:"list" /c
 if not "%PCR_RC%"=="0" pause
 exit /b %PCR_RC%
 #<PS1>
+# ======================================================================================================
+# بخشِ PowerShell ِ PC-Remote-Controller (بخشِ بالا فقط پوستهٔ .bat است): کنسولِ شخصیِ مالک برای کامپیوترهایش.
+# ورودی (آرگومان‌های PCR_ARGS): بدونِ آرگومان = پنجره | list | screen NAME | run NAME فرمان | put NAME محلی راه‌دور |
+#   get NAME راه‌دور محلی | selftest [NAME] | dryrun | shot FILE.png   (مسیرِ دارای فاصله را در نقل‌قول بگذارید).
+# خروجی: کدِ خروج؛ در حالتِ بدونِ پنجره، متنِ نتیجه روی کنسول.
+# اثرِ جانبی: فقط پوشهٔ %LOCALAPPDATA%\PCRemoteController (کلیدِ خودِ این رایانه، known_hosts، ssh_config، فهرستِ بدونِ رمز)؛ و در دکمهٔ
+#   «تصویر»، RustDesk2.toml ِ همین کاربر (با پشتیبان). نیازی به Administrator نیست و چیزی نصب نمی‌شود. dryrun همه‌چیز را فقط چاپ می‌کند.
+# ======================================================================================================
+# --- مقدارهای زمانِ ساختنِ فایل (`pc invite-ctl`)
 $HostName = '@@HOST@@'
 $SshPort = @@SSH_PORT@@
 $KnownHosts = '@@KNOWN_HOSTS@@'
@@ -30,10 +40,12 @@ $RdKey = '@@RD_KEY@@'
 $RdExe = '@@RD_EXE@@'
 $RdSha = '@@RD_SHA256@@'
 $RdVer = '@@RD_VERSION@@'
+$RdApi = 'https://admin.rustdesk.com'          # مثلِ Setup: api-server عمومی ⇒ RustDesk نبض/sysinfo/audit نمی‌فرستد و تلاشِ بیهودهٔ TCP-proxy هم نمی‌کند (توضیحِ کامل در PC-Remote-Setup)
 $ZipSha = '@@ZIP_SHA256@@'
 $Expires = '@@EXPIRES@@'
 $CtlUser = '@@CTL_USER@@'
 $EnrollUser = '@@ENROLL_USER@@'
+# --- پوشهٔ داده و مسیرهای فایل‌ها (PCR_CTL_HOME برای آزمون)
 $Utf8 = New-Object Text.UTF8Encoding $false
 $CtlHome = $(if ($env:PCR_CTL_HOME) { $env:PCR_CTL_HOME } else { Join-Path $env:LOCALAPPDATA 'PCRemoteController' })
 $KeyPath = Join-Path $CtlHome 'ctl_key'
@@ -42,18 +54,37 @@ $CfgPath = Join-Path $CtlHome 'ssh_config'
 $StatePath = Join-Path $CtlHome 'config.json'
 $ListPath = Join-Path $CtlHome 'computers.json'
 $RdLocal = Join-Path $CtlHome 'rustdesk\rustdesk.exe'
-$Tokens = @("$env:PCR_ARGS".Trim() -split '\s+' | Where-Object { $_ })
+# «a "b c" d» ← @('a','b c','d'): بخشِ داخلِ نقل‌قول را یک تکه می‌کند و نقل‌قول را برمی‌دارد (برای مسیرِ دارای فاصله در put/get).
+function Split-Args($s) {
+    $out = @()
+    foreach ($m in [regex]::Matches([string]$s, '"([^"]*)"|(\S+)')) {
+        if ($m.Groups[1].Success) { $out += $m.Groups[1].Value } else { $out += $m.Groups[2].Value }
+    }
+    return $out          # عناصر تک‌تک خارج می‌شوند؛ فراخوان با @(...) آن‌ها را دوباره آرایه می‌کند
+}
+
+# متنِ خامِ آرگومان‌ها از تکهٔ شمارهٔ $n به بعد (بدونِ دست‌زدن به نقل‌قول‌ها): برای «run NAME فرمان» که فرمان باید همان‌طور که تایپ شده برود.
+function Raw-After($s, $n) {
+    $m = [regex]::Matches([string]$s, '"[^"]*"|\S+')
+    if ($m.Count -le $n) { return '' }
+    return ([string]$s).Substring($m[$n].Index).Trim()
+}
+
+$Tokens = @(Split-Args "$env:PCR_ARGS")
 $Cmd = $Tokens | Select-Object -First 1
 $DryRun = ($Cmd -eq 'dryrun')
 $Computers = @()
 $ServerInfo = $null
 
+# چاپِ یک پیام روی کنسول.
 function Say($m) { Write-Host $m }
+# در حالتِ dryrun: کاری را که «انجام می‌شد» چاپ می‌کند.
 function Dry($m) { Say ('[dry-run] ' + $m) }
 
-# forward slashes + quotes: what ssh_config / ssh options accept on Windows
+# اسلشِ رو به جلو (همان چیزی که ssh_config و گزینه‌های ssh روی ویندوز می‌پذیرند).
 function Fs($p) { return ([string]$p).Replace('\', '/') }
 
+# مسیرِ یک برنامهٔ OpenSSH (ssh.exe, ssh-keygen.exe, scp.exe) را پیدا می‌کند؛ نبود ⇒ $null.
 function Find-Tool($name) {
     foreach ($d in @((Join-Path $env:SystemRoot 'System32\OpenSSH'), (Join-Path $env:ProgramFiles 'OpenSSH'))) {
         $p = Join-Path $d $name
@@ -64,8 +95,9 @@ function Find-Tool($name) {
     return $null
 }
 
+# برنامهٔ کنسولی را اجرا می‌کند؛ {Code, Out, Err} برمی‌گرداند (ورودیِ اختیاری از فایل؛ بعد از $timeoutSec ثانیه کشته می‌شود و کد ۱۲۴).
 function Run-Native($exe, $argLine, $stdinFile, $timeoutSec) {
-    # runs a console program, captures stdout/stderr (files; no PowerShell 5.1 stderr surprises), kills it after the timeout
+    # خروجی‌ها در فایل گرفته می‌شود (دردسرِ stderr ِ PowerShell 5.1 را ندارد)
     $base = Join-Path $CtlHome ('run-' + [guid]::NewGuid().ToString('N'))
     $p = @{ FilePath = $exe; ArgumentList = $argLine; NoNewWindow = $true; PassThru = $true; RedirectStandardOutput = ($base + '.out'); RedirectStandardError = ($base + '.err') }
     if ($stdinFile) { $p.RedirectStandardInput = $stdinFile }
@@ -81,16 +113,19 @@ function Run-Native($exe, $argLine, $stdinFile, $timeoutSec) {
     return @{ Code = $(if ($timedOut) { 124 } else { $proc.ExitCode }); Out = $o; Err = $e }
 }
 
+# دسترسیِ یک فایل را فقط به کاربرِ فعلی می‌دهد (ssh کلیدِ خصوصیِ خوانا برای دیگران را رد می‌کند).
 function Lock-ToMe($path) {
-    # ssh refuses a private key other accounts can read: leave only the current user (no admin rights needed)
+    # بدونِ نیاز به دسترسیِ مدیر: فقط کاربرِ فعلی می‌ماند
     $null = & icacls.exe $path /inheritance:r /grant:r ($env:USERNAME + ':F')
 }
 
+# آرگومان‌های پایهٔ ssh به سرور (کلیدِ همین رایانه، known_hosts ِ سنجاق‌شده، کاربر، درخواست).
 function Ssh-Base($user, $request) {
     return ('-i "{0}" -p {1} -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={2}" {3}@{4} {5}' -f `
             (Fs $KeyPath), $SshPort, (Fs $KnownPath), $user, $HostName, $request)
 }
 
+# ssh/ssh-keygen/scp را پیدا می‌کند؛ نبودنشان ⇒ خطای فارسی با راهِ نصبِ «OpenSSH Client».
 function Ensure-Tools {
     $script:Ssh = Find-Tool 'ssh.exe'
     $script:Keygen = Find-Tool 'ssh-keygen.exe'
@@ -100,8 +135,9 @@ function Ensure-Tools {
     }
 }
 
+# جفت‌کلیدِ ed25519 ِ خودِ این رایانه را (یک بار) می‌سازد؛ کلیدِ خصوصی هرگز از اینجا بیرون نمی‌رود. در dryrun فقط چاپ.
 function Ensure-Key {
-    # the controller's own key pair (ed25519), made once on THIS computer
+    # فقط یک بار روی همین رایانه ساخته می‌شود
     if (-not (Test-Path -LiteralPath $CtlHome) -and -not $DryRun) { New-Item -ItemType Directory -Force -Path $CtlHome | Out-Null }
     if ((Test-Path -LiteralPath $KeyPath) -and (Test-Path -LiteralPath ($KeyPath + '.pub'))) { return }
     if ($DryRun) { Dry ('ssh-keygen -t ed25519 -> ' + $KeyPath + ' (+ .pub); only the current user may read the private key'); return }
@@ -111,19 +147,22 @@ function Ensure-Key {
     Lock-ToMe $KeyPath
 }
 
+# known_hosts را با کلیدِ میزبانِ سنجاق‌شدهٔ سرور می‌نویسد. در dryrun فقط چاپ.
 function Write-BaseKnown {
-    # the server's host key (pinned: «StrictHostKeyChecking yes», never accept-new)
+    # کلیدِ میزبان سنجاق است: «StrictHostKeyChecking yes»، هرگز accept-new
     if ($DryRun) { Dry ('write ' + $KnownPath + ' (the server''s host key)'); return }
     [IO.File]::WriteAllText($KnownPath, ($KnownHosts + "`n"), $Utf8)
 }
 
+# وضعیتِ ثبتِ این کنترلر (config.json: enrolled, id, at) یا $null.
 function Get-State {
     if (Test-Path -LiteralPath $StatePath) { try { return (Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {} }
     return $null
 }
 
+# کلیدِ «عمومیِ» این رایانه را با دعوتِ داخلِ این فایل در سرور ثبت می‌کند (تکرارپذیر؛ دعوت فقط تا پایانِ درخواست روی دیسک است).
 function Enroll-Controller {
-    # registers this computer's PUBLIC key with the server (with the invitation inside this file); idempotent
+    # اگر قبلاً ثبت شده باشد کاری نمی‌کند
     $st = Get-State
     if ($st -and $st.enrolled) { return }
     Say 'ثبتِ این رایانه به‌عنوان کنترلر روی سرور ...'
@@ -152,8 +191,9 @@ function Enroll-Controller {
     [IO.File]::WriteAllText($StatePath, (@{ enrolled = $true; id = $j.id; at = (Get-Date).ToString('s') } | ConvertTo-Json -Compress), $Utf8)
 }
 
+# known_hosts (سرور + کلیدِ میزبانِ هر کامپیوتر) و ssh_config (پرش از سرور + یک نامِ مستعار برای هر کامپیوتر و برای مسیرِ مستقیم) را می‌نویسد.
 function Write-SshConfig {
-    # known_hosts (the server + every computer's pinned host key) and ssh_config (jump host + one alias per computer)
+    # فایل‌ها با هر بارِ گرفتنِ فهرست دوباره ساخته می‌شوند؛ دستی ویرایش نکنید
     $known = @($KnownHosts)
     $cfg = New-Object System.Collections.Generic.List[string]
     $common = @('  IdentitiesOnly yes', ('  IdentityFile "{0}"' -f (Fs $KeyPath)), ('  UserKnownHostsFile "{0}"' -f (Fs $KnownPath)), '  StrictHostKeyChecking yes', '  BatchMode yes', '  ServerAliveInterval 30')
@@ -175,8 +215,19 @@ function Write-SshConfig {
     [IO.File]::WriteAllText($CfgPath, (($cfg -join "`n") + "`n"), $Utf8)
 }
 
+# نسخهٔ نگه‌داشته‌شدهٔ فهرست (computers.json) را بدونِ هیچ رمز می‌نویسد: رمزِ RustDesk فقط در حافظه می‌ماند و هر بار از سرور گرفته می‌شود
+# (پیش‌تر کلِ جوابِ سرور با رمزِ همهٔ کامپیوترها به‌صورتِ متنِ ساده روی دیسک می‌ماند). ورودی: شیءِ جوابِ list.
+function Save-ListCache($j) {
+    $copy = $j | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    foreach ($c in @($copy.computers)) {
+        if ($c.rd -and $c.rd.PSObject.Properties['password']) { $c.rd.PSObject.Properties.Remove('password') }
+    }
+    [IO.File]::WriteAllText($ListPath, ($copy | ConvertTo-Json -Depth 8 -Compress), $Utf8)
+}
+
+# فهرست را از سرور می‌گیرد (دستورِ اجباریِ list ِ کاربرِ کنترلر): کامپیوترها، وضعیتِ تونل/مستقیم/RustDesk، شناسه و رمزِ RustDesk. رمزها فقط در حافظه می‌مانند.
 function Load-List {
-    # asks the server (forced command `list` of the controller user, @@CTL_USER@@ on the server): computers, tunnel/direct/RustDesk state, RustDesk ID + password
+    # کاربرِ کنترلر روی سرور: @@CTL_USER@@ (فقط همین دستور را می‌تواند)
     if ($DryRun) {
         Dry ('ssh ' + $CtlUser + '@' + $HostName + ':' + $SshPort + ' list   (the server answers with the computers)')
         $script:Computers = @([pscustomobject]@{ name = 'demo-pc'; user = 'user'; port = 22301; windows = 'Windows 10'; tunnel = $true; host_key = 'ssh-ed25519 AAAA';
@@ -191,52 +242,63 @@ function Load-List {
     if (-not $j.ok) { $script:LastError = [string]$j.message; return $false }
     $script:Computers = @($j.computers)
     $script:ServerInfo = $j.server
-    [IO.File]::WriteAllText($ListPath, $line, $Utf8)
+    Save-ListCache $j
     Write-SshConfig
     return $true
 }
 
+# کامپیوتر روشن است؟ (تونل بالاست یا مسیرِ مستقیم جواب می‌دهد)
 function Is-Online($c) { return ($c.tunnel -eq $true) -or ($c.direct -and $c.direct.up -eq $true) }
 
+# نامِ مستعارِ ssh برای رفتن به کامپیوتر: مستقیم (IP ثابت) اگر جواب می‌دهد، وگرنه پرش از راهِ سرور.
 function Host-Alias($c) {
-    # the direct (fixed-IP) address when it answers, otherwise the jump through the server
+    # (دو نامِ مستعار در ssh_config هست: pcr-NAME و pcr-NAME-direct)
     if ($c.direct -and $c.direct.up -eq $true) { return ('pcr-' + $c.name + '-direct') }
     return ('pcr-' + $c.name)
 }
 
+# متنِ فارسیِ مسیرِ اتصال برای ستونِ فهرست (مستقیم / از راهِ سرور / —).
 function Route-Text($c) {
     if ($c.direct -and $c.direct.up -eq $true) { return 'مستقیم (IP ثابت)' }
     if ($c.tunnel -eq $true) { return 'از راهِ سرور (تونل)' }
     return '—'
 }
 
-# ---------------------------------------------------------------- actions ---------------------------------------------------------
+# ---------------------------------------------------------------- کارهای دکمه‌ها ---------------------------------------------------------
+# یک ترمینال باز می‌کند و ssh را در آن اجرا می‌کند: Windows Terminal اگر هست، وگرنه پنجرهٔ معمولی.
 function Open-Terminal($title, $argLine) {
-    # Windows Terminal if present, otherwise an ordinary console window
+    # (در dryrun فقط می‌گوید چه باز می‌شد)
     $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
     if ($DryRun) { Dry ('open a terminal: ssh ' + $argLine); return }
     if ($wt) { Start-Process -FilePath $wt.Source -ArgumentList ('new-tab --title "{0}" "{1}" {2}' -f $title, $script:Ssh, $argLine) }
     else { Start-Process -FilePath $script:Ssh -ArgumentList $argLine }
 }
 
+# دکمهٔ «خط فرمان (SSH)»: ترمینالِ تعاملیِ PowerShell روی کامپیوتر (از راهِ سرور، یا مستقیم).
 function Act-Ssh($c) {
     Open-Terminal ('PC: ' + $c.name) ('-F "{0}" -t {1}' -f (Fs $CfgPath), (Host-Alias $c))
 }
 
+# دکمهٔ «فرمانِ تکی»: یک فرمانِ PowerShell را روی کامپیوتر اجرا می‌کند و {Code, Out, Err} برمی‌گرداند (در dryrun فقط چاپ).
 function Act-Command($c, $text) {
     $a = ('-F "{0}" {1} {2}' -f (Fs $CfgPath), (Host-Alias $c), $text)
     if ($DryRun) { Dry ('ssh ' + $a); return @{ Code = 0; Out = '(dry-run)'; Err = '' } }
     return (Run-Native $script:Ssh $a $null 120)
 }
 
+# «نام‌مستعار:مسیر» را یک آرگومانِ نقل‌قول‌دار می‌کند تا مسیرِ دارای فاصله (در سمتِ کامپیوترِ راه‌دور) دو تکه نشود.
+function Scp-Remote($c, $path) { return ('"{0}:{1}"' -f (Host-Alias $c), $path) }
+
+# دکمهٔ «انتقالِ فایل»: scp در یک پنجرهٔ PowerShell (جهتِ ارسال یا گرفتن)؛ همهٔ مسیرها نقل‌قول‌دار تا فاصله مشکل نسازد.
 function Act-Copy($c, $toPc, $local, $remote) {
-    $src = $(if ($toPc) { ('"{0}"' -f $local) } else { ('{0}:{1}' -f (Host-Alias $c), $remote) })
-    $dst = $(if ($toPc) { ('{0}:{1}' -f (Host-Alias $c), $remote) } else { ('"{0}"' -f $local) })
+    $src = $(if ($toPc) { ('"{0}"' -f $local) } else { (Scp-Remote $c $remote) })
+    $dst = $(if ($toPc) { (Scp-Remote $c $remote) } else { ('"{0}"' -f $local) })
     $a = ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $src, $dst)
     if ($DryRun) { Dry ('scp ' + $a); return }
     Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -NoExit -Command "& ''{0}'' {1}; if ($?) {{ Write-Host ''OK: done'' }} else {{ Write-Host ''FAILED'' }}"' -f $script:Scp, $a)
 }
 
+# دکمهٔ RDP (ویندوزِ Pro): تونلِ ssh -L ِ ۳۳۹۰←۳۳۸۹ را از راهِ سرور باز می‌کند و mstsc را می‌زند.
 function Act-Rdp($c) {
     $a = ('-F "{0}" -N -L 127.0.0.1:3390:127.0.0.1:3389 {1}' -f (Fs $CfgPath), (Host-Alias $c))
     if ($DryRun) { Dry ('ssh ' + $a + '   then: mstsc /v:127.0.0.1:3390'); return }
@@ -245,8 +307,9 @@ function Act-Rdp($c) {
     Start-Process -FilePath 'mstsc.exe' -ArgumentList '/v:127.0.0.1:3390'
 }
 
+# تنظیماتِ RustDesk ِ سرور (host, port, relay, key): جوابِ list معتبر است و مقدارهای داخلِ فایل پشتیبان‌اند.
 function Rd-Server-Values {
-    # the server's own RustDesk settings (the list answer is authoritative; the file's values are the fallback)
+    # (اگر سرور نشانی/کلیدش را عوض کند، همین جا درست می‌شود)
     $s = $script:ServerInfo
     $rh = $(if ($s -and $s.rd_host) { [string]$s.rd_host } else { $RdHost })
     $rp = $(if ($s -and $s.rd_port) { [int]$s.rd_port } else { $RdPort })
@@ -255,8 +318,9 @@ function Rd-Server-Values {
     return @{ host = $rh; port = $rp; relay = $rr; key = $rk }
 }
 
+# هر چه مالک در RustDesk2.toml ِ خودش دارد نگه می‌دارد و فقط تنظیماتِ سرورِ «ما» را جایگزین می‌کند. برمی‌گرداند متنِ تازه.
 function Merge-RdToml($existing, $v) {
-    # keeps whatever else the owner has in his RustDesk2.toml; only OUR four server settings are replaced
+    # بخشِ [options] ِ مالک (مثلاً تم یا رمزِ خودش) دست‌نخورده می‌ماند
     $mine = '^\s*(rendezvous_server|custom-rendezvous-server|relay-server|key|api-server)\s*='
     $top = New-Object System.Collections.Generic.List[string]
     $opt = New-Object System.Collections.Generic.List[string]
@@ -269,10 +333,11 @@ function Merge-RdToml($existing, $v) {
     }
     $lines = @(("rendezvous_server = '{0}:{1}'" -f $v.host, $v.port)) + @($top) + @('', '[options]',
         ("custom-rendezvous-server = '{0}:{1}'" -f $v.host, $v.port), ("relay-server = '{0}:{1}'" -f $v.host, $v.relay),
-        ("key = '{0}'" -f $v.key), "api-server = ''") + @($opt)
+        ("key = '{0}'" -f $v.key), ("api-server = '{0}'" -f $RdApi)) + @($opt)
     return (($lines -join "`n") + "`n")
 }
 
+# مسیرِ RustDesk ِ نصب‌شده یا نسخهٔ قابل‌حملِ خودمان؛ هیچ‌کدام نبود ⇒ $null.
 function Find-RustDesk {
     $inst = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
     if (Test-Path -LiteralPath $inst) { return $inst }
@@ -280,8 +345,9 @@ function Find-RustDesk {
     return $null
 }
 
+# RustDesk روی این رایانه نیست: نسخهٔ قابل‌حملِ سنجاق‌شده را از سرور (کانالِ SSH، SHA-256 ِ سنجیده) در پوشهٔ خودمان می‌گیرد. مسیرش را برمی‌گرداند.
 function Get-RdClient {
-    # no RustDesk on this computer: fetch the pinned portable client from the server (over SSH, SHA-256 checked) into our own folder
+    # (فایلِ ناقص با .part گرفته و فقط پس از سنجشِ SHA-256 جابه‌جا می‌شود)
     $dir = Split-Path $RdLocal
     if ($DryRun) { Dry ('fetch the RustDesk client from the server (ssh ' + $CtlUser + '@' + $HostName + ' rustdesk-exe) into ' + $RdLocal + ' and check SHA-256 ' + $RdSha.Substring(0, 12) + '...'); return $RdLocal }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -296,6 +362,7 @@ function Get-RdClient {
     return $RdLocal
 }
 
+# دکمهٔ «تصویر (گرافیکی)»: RustDesk را با تنظیمِ سرورِ ما، شناسه و رمزِ آن کامپیوتر راه می‌اندازد (تنظیمِ قبلیِ مالک پشتیبان می‌شود).
 function Act-Screen($c) {
     if (-not $c.rd -or -not $c.rd.id) { throw ('روی «' + $c.name + '» هنوز RustDesk راه‌اندازی نشده (فایلِ راه‌اندازیِ تازه را روی آن اجرا کنید).') }
     $v = Rd-Server-Values
@@ -305,7 +372,7 @@ function Act-Screen($c) {
     $toml = Join-Path $cfgDir 'RustDesk2.toml'
     $old = $(if (Test-Path -LiteralPath $toml) { [IO.File]::ReadAllText($toml) } else { '' })
     $new = Merge-RdToml $old $v
-    $changed = ($old -notmatch [regex]::Escape(("custom-rendezvous-server = '{0}:{1}'" -f $v.host, $v.port))) -or ($old -notmatch [regex]::Escape(("key = '{0}'" -f $v.key)))
+    $changed = ($old -notmatch [regex]::Escape(("custom-rendezvous-server = '{0}:{1}'" -f $v.host, $v.port))) -or ($old -notmatch [regex]::Escape(("key = '{0}'" -f $v.key))) -or ($old -notmatch [regex]::Escape(("api-server = '{0}'" -f $RdApi)))
     if ($DryRun) {
         if ($changed) { Dry ('back up ' + $toml + ' once (.before-pc-remote-controller) and set OUR server in it: ' + $v.host + ':' + $v.port + ' relay ' + $v.relay + ' key ' + $v.key.Substring(0, 8) + '...') }
         Dry ('start ' + $exe + ' --connect ' + $c.rd.id + ' --password ***'); return
@@ -325,7 +392,8 @@ function Act-Screen($c) {
     Start-Process -FilePath $exe -ArgumentList ('--connect {0} --password "{1}"' -f $c.rd.id, $c.rd.password)
 }
 
-# ---------------------------------------------------------------- small forms ----------------------------------------------------
+# ---------------------------------------------------------------- فرم‌های کوچک ----------------------------------------------------
+# یک فرمِ کوچکِ تیره و راست‌به‌چپ می‌سازد (عنوان، عرض، ارتفاع).
 function New-Dark($title, $w, $h) {
     $f = New-Object Windows.Forms.Form
     $f.Text = $title; $f.ClientSize = New-Object Drawing.Size($w, $h); $f.StartPosition = 'CenterParent'
@@ -335,6 +403,7 @@ function New-Dark($title, $w, $h) {
     return $f
 }
 
+# دکمهٔ تیره روی فرم می‌گذارد و رویدادِ کلیک را به $cb وصل می‌کند.
 function Add-Btn($form, $text, $x, $y, $w, $cb) {
     $b = New-Object Windows.Forms.Button
     $b.Text = $text; $b.Location = New-Object Drawing.Point($x, $y); $b.Size = New-Object Drawing.Size($w, 36); $b.FlatStyle = 'Flat'
@@ -342,12 +411,14 @@ function Add-Btn($form, $text, $x, $y, $w, $cb) {
     $b.Add_Click($cb); $form.Controls.Add($b); return $b
 }
 
+# برچسبِ متنی روی فرم می‌گذارد.
 function Add-Lbl($form, $text, $x, $y, $w) {
     $l = New-Object Windows.Forms.Label
     $l.Text = $text; $l.Location = New-Object Drawing.Point($x, $y); $l.Size = New-Object Drawing.Size($w, 24); $l.ForeColor = [Drawing.Color]::FromArgb(154, 160, 166)
     $form.Controls.Add($l); return $l
 }
 
+# جعبهٔ متن روی فرم می‌گذارد (چندخطی اختیاری).
 function Add-Box($form, $text, $x, $y, $w, $multi, $h) {
     $t = New-Object Windows.Forms.TextBox
     $t.Text = $text; $t.Location = New-Object Drawing.Point($x, $y); $t.Size = New-Object Drawing.Size($w, $(if ($h) { $h } else { 26 }))
@@ -356,6 +427,7 @@ function Add-Box($form, $text, $x, $y, $w, $multi, $h) {
     $form.Controls.Add($t); return $t
 }
 
+# فرمِ «انتقالِ فایل»: جهت، مسیرِ محلی (با دکمهٔ انتخاب) و مسیرِ راه‌دور؛ «شروع» Act-Copy را صدا می‌زند.
 function Show-FileForm($c, $owner) {
     $f = New-Dark ('انتقالِ فایل - ' + $c.name) 560 300
     Add-Lbl $f 'جهت:' 18 16 80 | Out-Null
@@ -377,6 +449,7 @@ function Show-FileForm($c, $owner) {
     [void]$f.ShowDialog($owner)
 }
 
+# فرمِ «فرمانِ تکی»: یک فرمانِ PowerShell می‌گیرد، اجرا می‌کند و خروجی/خطا/کدِ خروج را نشان می‌دهد.
 function Show-CommandForm($c, $owner) {
     $f = New-Dark ('فرمانِ تکی - ' + $c.name) 700 460
     Add-Lbl $f 'یک فرمانِ PowerShell (روی همان کامپیوتر، با دسترسیِ Administrator اجرا می‌شود):' 18 14 660 | Out-Null
@@ -392,7 +465,8 @@ function Show-CommandForm($c, $owner) {
     [void]$f.ShowDialog($owner)
 }
 
-# ---------------------------------------------------------------- the main window --------------------------------------------------
+# ---------------------------------------------------------------- پنجرهٔ اصلی --------------------------------------------------
+# پنجرهٔ اصلی: فهرستِ کامپیوترها با وضعیت و دکمه‌های تصویر / خط فرمان / انتقال فایل / فرمانِ تکی / RDP / تازه‌سازی. با $shotPath فقط عکسِ پنجره را در PNG می‌گذارد.
 function Show-Main($shotPath) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -482,15 +556,24 @@ function Show-Main($shotPath) {
     return 0
 }
 
-# ---------------------------------------------------------------- non-GUI modes ----------------------------------------------------
-function Self-Test {
-    # no window: enrol (first run), list, then reach the first online computer through the server as jump host and run `hostname`
+# ---------------------------------------------------------------- حالت‌های بدونِ پنجره ----------------------------------------------------
+# آزمونِ بدونِ پنجره: ثبت (اولین اجرا)، فهرست، بعد از راهِ سرور (پرش) به «یک» کامپیوترِ روشن می‌رود و `hostname` می‌زند.
+# $want = نامِ کامپیوتر (selftest NAME)؛ بدونِ آن، اولین کامپیوترِ روشن؛ و برنامه می‌گوید کدام را برداشت (و اگر چند تا روشن بود، آن را هم می‌گوید).
+function Self-Test($want) {
     Say 'selftest: key + enrolment + list'
     if (-not (Load-List)) { throw ('list failed: ' + $script:LastError) }
     Say ('selftest: ' + $script:Computers.Count + ' computer(s)')
     foreach ($c in $script:Computers) { Say ('  ' + $c.name + '  online=' + (Is-Online $c) + '  route=' + (Route-Text $c) + '  rd=' + $(if ($c.rd) { $c.rd.id + ' online=' + $c.rd.online } else { '-' })) }
-    $c = $script:Computers | Where-Object { Is-Online $_ } | Select-Object -First 1
-    if (-not $c) { Say 'selftest: no computer is online; stopping after the list'; return 0 }
+    $online = @($script:Computers | Where-Object { Is-Online $_ })
+    if ($want) {
+        $c = $script:Computers | Where-Object { $_.name -eq $want } | Select-Object -First 1
+        if (-not $c) { throw ('کامپیوتری به نام «' + $want + '» در فهرست نیست.') }
+        if (-not (Is-Online $c)) { Say ('selftest: ' + $want + ' is offline; nothing to test'); return 1 }
+    } else {
+        $c = $online | Select-Object -First 1
+        if (-not $c) { Say 'selftest: no computer is online; stopping after the list'; return 0 }
+        if ($online.Count -gt 1) { Say ('selftest: ' + $online.Count + ' computers are online (' + (($online | ForEach-Object { $_.name }) -join ', ') + '); testing «' + $c.name + '». To test another one:  selftest NAME') }
+    }
     $r = Act-Command $c '"hostname"'
     Say ('selftest: ssh through the jump host to ' + $c.name + ' -> exit ' + $r.Code + ' : ' + $r.Out.Trim())
     if ($r.Code -ne 0) { Say ('selftest: stderr: ' + $r.Err.Trim()); return 1 }
@@ -498,6 +581,7 @@ function Self-Test {
     return 0
 }
 
+# یک کامپیوتر را با نامش از فهرستِ گرفته‌شده برمی‌گرداند (یا خطای فارسیِ روشن).
 function Find-Computer($name) {
     # یک کامپیوتر را با نامش از فهرستِ گرفته‌شده برمی‌گرداند (یا خطای فارسیِ روشن)
     $c = $script:Computers | Where-Object { $_.name -eq $name } | Select-Object -First 1
@@ -505,6 +589,7 @@ function Find-Computer($name) {
     return $c
 }
 
+# حالتِ خطِ فرمان (بدونِ پنجره): list | screen NAME | run NAME فرمان | put/get NAME مسیرها. برمی‌گرداند کدِ خروج.
 function Cli-Mode($mode, $rest) {
     # حالتِ خطِ فرمان (بدونِ پنجره): list | screen NAME | run NAME فرمان | put/get NAME مسیرها.  برمی‌گرداند کدِ خروج.
     Add-Type -AssemblyName System.Windows.Forms
@@ -519,15 +604,16 @@ function Cli-Mode($mode, $rest) {
     if ($mode -eq 'put' -or $mode -eq 'get') {
         # put NAME محلی راه‌دور  |  get NAME راه‌دور محلی   (scp از راهِ سرور؛ بدونِ پنجره، نتیجه روی خروجی)
         if ($rest.Count -lt 3) { throw 'put/get: NAME و دو مسیر لازم است.' }
-        $src = $(if ($mode -eq 'put') { ('"{0}"' -f $rest[1]) } else { ('{0}:{1}' -f (Host-Alias $c), $rest[1]) })
-        $dst = $(if ($mode -eq 'put') { ('{0}:{1}' -f (Host-Alias $c), $rest[2]) } else { ('"{0}"' -f $rest[2]) })
+        $src = $(if ($mode -eq 'put') { ('"{0}"' -f $rest[1]) } else { (Scp-Remote $c $rest[1]) })
+        $dst = $(if ($mode -eq 'put') { (Scp-Remote $c $rest[2]) } else { ('"{0}"' -f $rest[2]) })
         $r = Run-Native $script:Scp ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $src, $dst) $null 300
         if ($r.Out) { Say $r.Out.TrimEnd() }
         if ($r.Err) { Say ('stderr: ' + $r.Err.TrimEnd()) }
         Say ($mode + ': exit ' + $r.Code)
         return $r.Code
     }
-    $text = (@($rest | Select-Object -Skip 1) -join ' ')
+    $text = Raw-After $env:PCR_ARGS 2          # «run NAME …»: از تکهٔ سوم به بعد، دقیقاً همان‌طور که تایپ شده
+    if (-not $text) { $text = (@($rest | Select-Object -Skip 1) -join ' ') }
     if (-not $text) { throw 'فرمان را بدهید.' }
     $r = Act-Command $c ('"' + $text.Replace('"', '\"') + '"')
     Say $r.Out.TrimEnd()
@@ -535,6 +621,7 @@ function Cli-Mode($mode, $rest) {
     return $r.Code
 }
 
+# dryrun: ثبت (چاپ)، فهرستِ ساختگی و همهٔ پنج کارِ دکمه‌ها را فقط چاپ می‌کند؛ هیچ چیز اجرا یا ساخته نمی‌شود.
 function Dry-Actions {
     Say '*** DRY RUN: nothing is started or changed; every action is only printed ***'
     $null = Load-List
@@ -549,6 +636,7 @@ function Dry-Actions {
     return 0
 }
 
+# --- نقطهٔ ورود: ابزارها، کلید، known_hosts؛ سپس بر اساسِ آرگومان: dryrun / selftest / shot / حالتِ خطِ فرمان / پنجره. خطا ⇒ پیام + کدِ ۱
 try {
     $script:LastError = ''
     Ensure-Tools
@@ -557,7 +645,7 @@ try {
     if ($DryRun) { Add-Type -AssemblyName System.Windows.Forms; Enroll-Controller; $code = Dry-Actions }
     else {
         Enroll-Controller
-        if ($Cmd -eq 'selftest') { $code = Self-Test }
+        if ($Cmd -eq 'selftest') { $code = Self-Test ($Tokens | Select-Object -Skip 1 -First 1) }
         elseif ($Cmd -eq 'shot') { $code = Show-Main ($Tokens | Select-Object -Skip 1 -First 1) }
         elseif ($Cmd -in @('list', 'screen', 'run', 'put', 'get')) { $code = Cli-Mode $Cmd @($Tokens | Select-Object -Skip 1) }
         else { $code = Show-Main $null }

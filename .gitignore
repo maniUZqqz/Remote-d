@@ -19,3 +19,5 @@ PC-Remote-Controller-*.bat
 id_ed25519
 *.sqlite3
 *.sqlite3-*
+# personal identifiers that must never reach the public repo (see bin/check-public.sh); kept on the server only
+check-public.deny

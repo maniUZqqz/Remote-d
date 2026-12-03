@@ -1,8 +1,11 @@
 #!/bin/bash
 # PC Remote - آزمونِ زندهٔ «دو ماشینه»: سرور (این‌جا) ⇄ یک کامپیوترِ ویندوزیِ واقعیِ ثبت‌شده.
-#   bin/live-test.sh [NAME]      NAME پیش‌فرض: $PCR_LIVE_TARGET یا desktop-eafbtgq
+#   bin/live-test.sh [NAME]      NAME پیش‌فرض: محتوای out/live-test.target، یا $PCR_LIVE_TARGET، یا «تنها کامپیوترِ ثبت‌شده» (اگر فقط یکی باشد)
 # خودکار اجرا می‌شود (systemd: pc-live-test.timer ← bin/live-test-watch.sh) وقتی تونلِ آن کامپیوتر برای اولین بار بالا بیاید؛
-# دستی هم می‌شود. نتیجه در  out/live-test.log  (خطِ آخر: RESULT: n passed, m failed, k skipped). کدِ خروج ۰ = هیچ شکستی نبود.
+# دستی هم می‌شود. نتیجه در  out/live-test.log  (خطِ آخر: RESULT: n passed, m failed, k skipped).
+# کدِ خروج: ۰ = همه چیز آزموده شد و شکستی نبود؛ ۱ = دست‌کم یک شکست؛ ۲ = اجرا نشد (ثبت‌نشده/تونل پایین/هدف معلوم نیست)؛
+#   ۳ = شکستی نبود ولی «ناقص» ماند (RustDesk هنوز روی آن کامپیوتر نیست پس بخشِ ۵ آزموده نشد). نگهبان با کدِ ۳ آزمون را «تمام‌شده» حساب
+#   نمی‌کند تا آزمونِ واقعیِ دو ماشینه بعداً، وقتی RustDesk آمد، اجرا شود (live-test-watch.sh).
 #
 # چه می‌آزماید (روی خودِ کامپیوتر، نه ساختگی):
 #   ۱ تونل بالا و ورودِ مدیر با کلیدِ سنجاق‌شده        ۲ فرمانِ PowerShell (و اینکه Administrator است)
@@ -12,15 +15,23 @@
 #   ۶ مسیرِ مستقیم (IP ثابت) اگر ثبت شده       ۷ وضعِ RDP (فقط گزارش)       ۸ سلامتِ سرورِ RustDesk (pc rd)
 # هیچ تنظیمِ دائمی روی کامپیوتر عوض نمی‌شود (جز آن «upgrade»ِ اختیاری). فایلِ موقتِ آزمون روی کامپیوتر پاک می‌شود.
 # متغیرها: PCR_LIVE_TARGET, PCR_LIVE_REMOTE_TMP (پیش‌فرض C:/Windows/Temp), PCR_LIVE_STANDIN=1 (کامپیوترِ ساختگیِ آزمایشگاه: متن‌ها را سخت نمی‌گیرد),
-#   PCR_LIVE_LOG, PCR_PC, و PCR_* ِ جعبهٔ آزمایش (pcr.local.env).
+#   PCR_LIVE_LOG, PCR_LIVE_OUT (پوشهٔ نشانه‌ها؛ پیش‌فرض out/ ِ مخزن)، PCR_PC, و PCR_* ِ جعبهٔ آزمایش (pcr.local.env).
 set -u
 HERE=$(dirname "$(readlink -f "$0")"); BASE=$(dirname "$HERE")
 [ -f "$BASE/pcr.local.env" ] && { set -a; . "$BASE/pcr.local.env"; set +a; }
 PC=${PCR_PC:-$HERE/pc}
-NAME=${1:-${PCR_LIVE_TARGET:-desktop-eafbtgq}}
+OUTDIR=${PCR_LIVE_OUT:-$BASE/out}
+# نامِ هدف: آرگومان، یا out/live-test.target، یا $PCR_LIVE_TARGET؛ وگرنه اگر فقط یک کامپیوتر ثبت شده همان (نامِ هیچ کامپیوتری در کد نیست)
+NAME=${1:-}
+[ -n "$NAME" ] || NAME=$(head -1 "$OUTDIR/live-test.target" 2>/dev/null | tr -d '[:space:]')
+[ -n "$NAME" ] || NAME=${PCR_LIVE_TARGET:-}
+if [ -z "$NAME" ]; then
+  NAME=$($PC list --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin)['computers']; print(d[0]['name'] if len(d)==1 else '')" 2>/dev/null)
+fi
 STANDIN=${PCR_LIVE_STANDIN:-0}
+INCOMPLETE=""
 RTMP=${PCR_LIVE_REMOTE_TMP:-C:/Windows/Temp}
-LOG=${PCR_LIVE_LOG:-$BASE/out/live-test.log}
+LOG=${PCR_LIVE_LOG:-$OUTDIR/live-test.log}
 mkdir -p "$(dirname "$LOG")" && chmod 700 "$(dirname "$LOG")" 2>/dev/null
 exec > >(tee -a "$LOG") 2>&1
 T=$(mktemp -d /tmp/pcr-live.XXXXXX); chmod 700 "$T"
@@ -49,7 +60,11 @@ PYEOF
 }
 trap cleanup EXIT
 
-echo "=== PC Remote live test: $NAME  $(date '+%F %T')  (server $(hostname))"
+echo "=== PC Remote live test: ${NAME:-?}  $(date '+%F %T')  (server $(hostname))"
+if [ -z "$NAME" ]; then
+  bad "the target computer is known" "(give a NAME, or write it into $OUTDIR/live-test.target, or set PCR_LIVE_TARGET)"
+  echo "RESULT: $PASS passed, $FAIL failed, $SKIP skipped"; exit 2
+fi
 if [ "$(row 'r is not None')" != "True" ]; then bad "the computer is enrolled" "('$NAME' is not in: pc list)"; echo "RESULT: $PASS passed, $FAIL failed, $SKIP skipped"; exit 2; fi
 if [ "$(row 'r["tunnel"]')" != "True" ]; then
   bad "1. the tunnel is up" "(down: the computer is off or offline; the watcher tries again by itself)"
@@ -140,12 +155,14 @@ out=$(ssh -F "$T/cfg" t hostname 2>&1 | tr -d '\r' | tail -1)
 echo "=== 5. RustDesk (the graphical remote)"
 RDID=$(row '(r["rd"] or {}).get("id","")')
 if [ -z "$RDID" ]; then
-  if [ -e "$BASE/out/live-test.upgrade" ]; then
-    echo "   no RustDesk on this computer yet; out/live-test.upgrade exists ⇒ running: pc $NAME upgrade (the new setup, silently)"
+  if [ -e "$OUTDIR/live-test.upgrade" ]; then
+    echo "   no RustDesk on this computer yet; $OUTDIR/live-test.upgrade exists => running: pc $NAME upgrade (the new setup, silently)"
     $PC "$NAME" upgrade 2 2>&1 | tail -12
-    sleep 5; RDID=$(row '(r["rd"] or {}).get("id","")')
+    for _ in $(seq 1 12); do RDID=$(row '(r["rd"] or {}).get("id","")'); [ -n "$RDID" ] && break; sleep 5; done
+    [ -n "$RDID" ] || bad "5. RustDesk after  pc $NAME upgrade" "(the upgrade ran but the computer reported no RustDesk ID; see the lines above)"
   else
-    skip "RustDesk" "(not installed on this computer: run the new PC-Remote-Setup.bat on it, or  pc $NAME upgrade ; or  touch $BASE/out/live-test.upgrade  so that this test does it by itself next time)"
+    skip "RustDesk" "(not installed on this computer: run the new PC-Remote-Setup.bat on it, or  pc $NAME upgrade ; or  touch $OUTDIR/live-test.upgrade  so that this test does it by itself next time)"
+    INCOMPLETE="RustDesk is not on this computer yet, so the graphical part (step 5) was NOT tested"
   fi
 fi
 if [ -n "$RDID" ]; then
@@ -178,4 +195,9 @@ out=$($PC rd 2>&1); has "pc rd: no FAIL (ports, registration, relay)" "$out" "OK
 case "$out" in *"FAIL"*) bad "pc rd" "$(echo "$out" | grep FAIL | head -2)";; esac
 
 echo "RESULT: $PASS passed, $FAIL failed, $SKIP skipped   ($NAME, $(date '+%F %T'))"
-[ "$FAIL" = 0 ]
+[ "$FAIL" = 0 ] || exit 1
+if [ -n "$INCOMPLETE" ]; then
+  echo "INCOMPLETE: $INCOMPLETE. This run does not count as the finished live test: the watcher tries again when RustDesk appears on the computer."
+  exit 3
+fi
+exit 0
