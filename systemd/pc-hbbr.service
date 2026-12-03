@@ -1,0 +1,29 @@
+# PC Remote - RustDesk relay server (hbbr). قالب؛ install.sh پرش می‌کند. وقتی دو کامپیوترِ پشتِ NAT نمی‌توانند مستقیم به هم برسند
+# (IP عوض‌شونده)، تصویر از همین رلی می‌گذرد. همان کلیدِ hbbs (-k _) و همان پوشهٔ داده.
+# مجوزِ باینری: AGPL-3.0 (RustDesk Server، نسخهٔ رسمی بدونِ تغییر؛ bin/pins.env)
+[Unit]
+Description=PC Remote - RustDesk relay server (hbbr)
+After=@@UNIT_PREFIX@@hbbs.service network-online.target
+Wants=@@UNIT_PREFIX@@hbbs.service network-online.target
+
+[Service]
+User=@@RD_USER@@
+Group=@@RD_USER@@
+WorkingDirectory=@@RD_DIR@@
+# hbbr باید کلیدِ hbbs را بخواند؛ تا ساخته نشده صبر می‌کند (وگرنه خودش یک جفت‌کلیدِ دیگر می‌سازد)
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -s @@RD_DIR@@/id_ed25519.pub ] && exit 0; sleep 1; done; exit 1'
+ExecStart=@@RD_BIN@@/hbbr -p @@RD_RELAY@@ -k _
+Restart=always
+RestartSec=3
+MemoryMax=96M
+TasksMax=256
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=@@RD_DIR@@
+CapabilityBoundingSet=
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

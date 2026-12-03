@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""pc-ctl - تنها فرمانی که کلیدِ «کنترلر» (رایانهٔ مالک، PC-Remote-Controller) روی سرور می‌تواند اجرا کند.
+
+فرمانِ اجباریِ کاربرِ `pcctl` (از راهِ sudo؛ authorized_keys را pcrlib.sync_ctl_keys می‌سازد). آرگومان‌ها:
+<شناسهٔ کنترلر> <فرمان>. فرمان‌های مجاز (هر چیزِ دیگر رد می‌شود؛ شِل ندارد):
+  list          JSON: {"server": ..., "computers": [...]} با وضعیتِ تونل/مستقیم/RustDesk و شناسه و رمزِ RustDesk ِ هر کامپیوتر
+  ping          {"ok": true}
+  rustdesk-exe  کلاینتِ RustDesk (آینهٔ سنجاق‌شده) روی stdout
+اتصالِ ssh به خودِ کامپیوترها از راهِ «پرشِ» همین سرور است (direct-tcpip به 127.0.0.1:پورتِ تونل؛ permitopen در کلید) نه با فرمان.
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pcrlib as L  # noqa: E402
+
+
+def say(obj):
+    """یک شیء JSON چاپ می‌کند."""
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def main():
+    """نقطهٔ ورود: کنترلرِ شناخته‌شده + فرمانِ فهرستِ سفید."""
+    if len(sys.argv) != 3:
+        say({"ok": False, "message": "usage"})
+        return 2
+    cid, cmd = sys.argv[1], sys.argv[2].strip()
+    ctl = L.read_json(os.path.join(L.CTL_DIR, os.path.basename(cid) + ".json"), None)
+    if not ctl:
+        say({"ok": False, "message": "unknown controller"})
+        return 1
+    if cmd == "ping":
+        say({"ok": True, "controller": cid})
+    elif cmd == "list":
+        ctl["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        L.write_atomic(os.path.join(L.CTL_DIR, cid + ".json"), json.dumps(ctl, indent=1))
+        say({"ok": True, "server": L.server_info(), "computers": L.computers_view(with_secrets=True, probe=True)})
+    elif cmd == "rustdesk-exe":
+        with open(L.RD_CLIENT_PATH, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    else:
+        say({"ok": False, "message": "command not allowed"})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,11 @@
+# PC Remote - هر ۲ دقیقه می‌بیند کامپیوترِ هدفِ آزمونِ زنده آنلاین شده یا نه (اگر آزمون قبلاً انجام شده، هیچ‌کاری نمی‌کند).
+[Unit]
+Description=PC Remote - watch for the live-test target
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

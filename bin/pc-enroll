@@ -1,70 +1,41 @@
 #!/usr/bin/env python3
-"""PC Remote - what a computer running PC-Remote-Setup.bat may ask this server (2026-11-10).
+"""PC Remote - آنچه «فایلِ راه‌اندازی» (کامپیوتر) و «فایلِ کنترلر» (رایانهٔ مالک) می‌توانند از این سرور بخواهند (نسخهٔ ۲).
 
-It is the forced command of the user `pcenroll` (through sudo; see install.sh): the invitation key inside the setup file
-can do nothing else. Arguments: <invite id> <request>; the request is one of
-    enroll        stdin {"computer", "user", "tunnel_pubkey", "host_key", "windows"} -> stdout {"name", "port", ...}
-    check         stdin {"name"} -> can the administrator log in through that computer's tunnel? {"ok", "message"}
-    openssh-zip   the Windows OpenSSH server package (for computers whose Windows cannot add the feature itself)
-Nothing here touches NMarketing.
+این فرمانِ اجباریِ کاربرِ `pcenroll` است (از راهِ sudo؛ install.sh): کلیدِ دعوتِ داخلِ فایل جز این هیچ کارِ دیگری نمی‌تواند.
+آرگومان‌ها: <شناسهٔ دعوت> <درخواست> [<IPِ مبدأ>]. دعوت دو نوع است (invites.json، فیلدِ kind؛ نبودنش = pc):
+  kind=pc  (فایلِ راه‌اندازیِ کامپیوتر):
+    enroll        stdin {"computer","user","tunnel_pubkey","host_key","windows"} -> {"name","port",...,"admin_pubkey","ctl_pubkeys","rd"}
+    check         stdin {"name"} -> آیا مدیر از راهِ تونلِ آن کامپیوتر می‌تواند وارد شود؟ {"ok","message"}
+    openssh-zip   بستهٔ OpenSSH ِ ویندوز (برای ویندوزی که خودش نمی‌تواند ویژگی را اضافه کند)
+    rustdesk-exe  کلاینتِ RustDesk (آینهٔ نسخهٔ سنجاق‌شده؛ SHA-256 در فایلِ راه‌اندازی است)
+    gui           stdin {"name","host_key","rd_id","rd_password","rd_version"} -> ثبتِ شناسه/رمزِ RustDesk؛ {"ok","online"}
+    direct        stdin {"name","host_key","ssh_port","rd_port"} -> ثبتِ «حالتِ IP ثابت» (۰ = خاموش)؛ {"ok","host",...}
+  kind=ctl (فایلِ کنترلرِ رایانهٔ مالک):
+    enroll-ctl    stdin {"label","pubkey"} -> کلیدِ عمومیِ کنترلر در کاربرِ pcctl ثبت می‌شود؛ {"ok","id","server"}
+«کامپیوترِ ثبت‌شده را فقط خودش (همان کلیدِ میزبان) می‌تواند دوباره ثبت کند»: gui/direct هم کلیدِ میزبان را می‌خواهند.
+هیچ‌چیزِ NMarketing را لمس نمی‌کند.
 """
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 
-BASE = "/opt/pc-remote"
-NODES = os.path.join(BASE, "nodes")
-INVITES = os.path.join(BASE, "invites.json")
-ZIP = os.path.join(BASE, "windows", "OpenSSH-Win64-v9.8.3.0p2.zip")
-TUNNEL_USER = "pcremote"
-TUNNEL_KEYS = "/var/lib/pcremote/.ssh/authorized_keys"
-KNOWN = "/root/.ssh/pc_known_hosts"
-ADMIN = "/root/.ssh/pc_admin"
-PUBLIC_HOST = "87.107.160.17"
-PORT_BASE = 22300
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pcrlib as L  # noqa: E402
 
-KEY_RE = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/]{60,100}={0,2})(?: [^\r\n]{0,120})?$")
-USER_RE = re.compile(r"^[^\s\"'@/\\:;|&<>`$*?%]{1,40}$")
+IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
 
 
 def fail(msg, code=1):
+    """پاسخِ خطا (JSON) چاپ می‌کند و خارج می‌شود."""
     print(json.dumps({"ok": False, "message": msg}))
     sys.exit(code)
 
 
-def read_json(path, default):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
-
-
-def write_atomic(path, text, mode=0o600, owner=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.chmod(tmp, mode)
-    if owner:
-        import pwd
-
-        pw = pwd.getpwnam(owner)
-        os.chown(tmp, pw.pw_uid, pw.pw_gid)
-    os.replace(tmp, path)
-
-
-def slug(computer):
-    s = re.sub(r"[^a-z0-9-]+", "-", (computer or "").lower()).strip("-")[:40]
-    return s or "pc"
-
-
 def stdin_json():
+    """بدنهٔ JSON را از stdin می‌خواند (حداکثر ۱۶ کیلوبایت؛ BOM ِ ویندوز را می‌اندازد)."""
     raw = sys.stdin.buffer.read(16384).decode("utf-8", "replace").strip().lstrip("﻿")
     try:
         d = json.loads(raw)
@@ -75,102 +46,199 @@ def stdin_json():
     return d
 
 
-def banner(port):
+def stream_file(path):
+    """یک فایلِ دودویی را تکه‌تکه روی stdout می‌ریزد (بستهٔ OpenSSH / کلاینتِ RustDesk)."""
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
-            s.settimeout(3)
-            data = s.recv(80)
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
     except OSError:
-        return ""
-    return data.decode("ascii", "replace").strip() if data.startswith(b"SSH-") else ""
+        fail("this file is not available on the server")
 
 
-def enroll():
+def touch(node, client_ip):
+    """زمانِ آخرین تماس و IPِ عمومیِ کامپیوتر (آنچه سرور دیده) را در رکورد می‌گذارد (ذخیره نمی‌کند؛ صدا زننده ذخیره می‌کند)."""
+    node["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if client_ip and IP_RE.match(client_ip):
+        node["last_ip"] = client_ip
+
+
+def verified_node(d):
+    """کامپیوترِ نامِ داده‌شده را برمی‌گرداند به شرطِ آن‌که کلیدِ میزبانِ فرستاده‌شده با کلیدِ سنجاق‌شدهٔ آن یکی باشد."""
+    node = L.node_load(d.get("name"))
+    if not node:
+        fail("this computer is not enrolled")
+    host = L.KEY_RE.match(str(d.get("host_key") or "").strip())
+    if not host or node.get("host_key") != "%s %s" % (host.group(1), host.group(2)):
+        fail("host key does not match the enrolled computer")
+    return node
+
+
+def enroll(client_ip):
+    """ثبتِ کامپیوتر: کلیدِ تونلش در pcremote (فقط پورتِ خودش)، کلیدِ میزبانش در pc_known_hosts، رکورد در nodes/.
+    در پاسخ: پورت، کلیدِ مدیر، کلیدهای کنترلرها (تا روی کامپیوتر مجاز شوند) و تنظیماتِ سرورِ RustDesk."""
     d = stdin_json()
-    name = slug(d.get("computer"))
+    name = L.slug(d.get("computer"))
     user = str(d.get("user") or "").strip()
-    tunnel = KEY_RE.match(str(d.get("tunnel_pubkey") or "").strip())
-    host = KEY_RE.match(str(d.get("host_key") or "").strip())
-    if not USER_RE.match(user):
+    tunnel = L.KEY_RE.match(str(d.get("tunnel_pubkey") or "").strip())
+    host = L.KEY_RE.match(str(d.get("host_key") or "").strip())
+    if not L.USER_RE.match(user):
         fail("bad Windows user name")
     if not tunnel or not host:
         fail("keys must be ssh-ed25519")
-    node_path = os.path.join(NODES, name + ".json")
-    node = read_json(node_path, {})
+    node = L.node_load(name) or {}
     host_line = "%s %s" % (host.group(1), host.group(2))
     if node.get("host_key") and node["host_key"] != host_line:
-        # a registered computer is only replaced by ITSELF (same sshd host key): a copied setup file cannot take its place
+        # یک کامپیوترِ ثبت‌شده فقط با «خودش» (همان کلیدِ میزبانِ sshd) جایگزین می‌شود: فایلِ کپی‌شده جایش را نمی‌گیرد
         fail("a computer named '%s' is already registered (with another host key). If this is a reinstall, the "
              "administrator first runs:  pc remove %s" % (name, name))
     port = node.get("port")
     if not port:
-        used = {read_json(os.path.join(NODES, f), {}).get("port") for f in os.listdir(NODES) if f.endswith(".json")} \
-            if os.path.isdir(NODES) else set()
-        port = PORT_BASE + 1
+        used = {n.get("port") for n in L.nodes()}
+        port = L.PORT_BASE + 1
         while port in used:
             port += 1
     marker = " pc:%s" % name
-    try:
-        with open(TUNNEL_KEYS, encoding="utf-8") as fh:
-            lines = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.rstrip().endswith(marker)]
-    except OSError:
-        lines = []
+    lines = [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)]
     lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
-    write_atomic(TUNNEL_KEYS, "\n".join(lines) + "\n", owner=TUNNEL_USER)
-    hk = "[127.0.0.1]:%d" % port
-    try:
-        with open(KNOWN, encoding="utf-8") as fh:
-            known = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.startswith(hk + " ")]
-    except OSError:
-        known = []
-    known.append("%s %s %s" % (hk, host.group(1), host.group(2)))     # the computer's own host key: pinned, never "accept-new"
-    write_atomic(KNOWN, "\n".join(known) + "\n")
+    L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
+    L.pin_host("127.0.0.1", port, host_line)                          # کلیدِ میزبانِ خودِ کامپیوتر: سنجاق، هرگز accept-new
     node.update({"name": name, "port": port, "user": user, "host_key": host_line, "computer": str(d.get("computer") or "")[:60],
                  "windows": str(d.get("windows") or "")[:120], "enrolled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                  "invite": sys.argv[1]})
-    write_atomic(node_path, json.dumps(node, indent=1, ensure_ascii=False))
-    with open(ADMIN + ".pub", encoding="utf-8") as fh:
+    touch(node, client_ip)
+    L.node_save(node)
+    L.sync_ctl_keys()                                                  # پورتِ تازه به permitopen ِ کنترلرها اضافه شود
+    with open(L.ADMIN + ".pub", encoding="utf-8") as fh:
         admin = fh.read().split()
-    print(json.dumps({"ok": True, "name": name, "port": port, "host": PUBLIC_HOST, "tunnel_user": TUNNEL_USER,
-                      "admin_pubkey": "%s %s" % (admin[0], admin[1])}))
+    print(json.dumps({"ok": True, "name": name, "port": port, "host": L.PUBLIC_HOST, "ssh_port": L.SSH_PORT,
+                      "tunnel_user": L.TUNNEL_USER, "admin_pubkey": "%s %s" % (admin[0], admin[1]),
+                      "ctl_pubkeys": L.ctl_pubkey_lines(), "rd": L.server_info(), "client_ip": node.get("last_ip", "")}))
 
 
-def check():
+def check(client_ip):
+    """آیا مدیر (کلیدِ pc_admin) از راهِ تونلِ این کامپیوتر وارد می‌شود؟ (گامِ آخرِ راه‌اندازی)"""
     d = stdin_json()
-    node = read_json(os.path.join(NODES, slug(d.get("name")) + ".json"), {})
+    node = L.node_load(d.get("name"))
     if not node:
         fail("this computer is not enrolled")
-    b = banner(node["port"])
+    b = L.banner("127.0.0.1", node["port"])
     if not b:
         fail("the tunnel is not up yet")
-    p = subprocess.run(["ssh", "-p", str(node["port"]), "-i", ADMIN, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-                        "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + KNOWN, "-l", node["user"],
-                        "127.0.0.1", "Write-Output pc-remote-ok"], capture_output=True, timeout=60)
+    p = subprocess.run(["ssh"] + L.ssh_opts(node["port"]) + ["-l", node["user"], "127.0.0.1", "Write-Output pc-remote-ok"],
+                       capture_output=True, timeout=60)
     out = (p.stdout + p.stderr).decode("utf-8", "replace")
     if p.returncode == 0 and "pc-remote-ok" in out:
         node["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        write_atomic(os.path.join(NODES, node["name"] + ".json"), json.dumps(node, indent=1, ensure_ascii=False))
+        touch(node, client_ip)
+        L.node_save(node)
         print(json.dumps({"ok": True, "message": b}))
     else:
         fail("login through the tunnel failed: " + out.strip()[-400:])
 
 
+def gui(client_ip):
+    """ثبتِ شناسه و رمزِ دائمیِ RustDesk ِ کامپیوتر (فقط نزدِ root، در nodes/). تکرارپذیر؛ پاسخ می‌گوید hbbs آن را آنلاین می‌بیند یا نه."""
+    d = stdin_json()
+    node = verified_node(d)
+    rid, pw = str(d.get("rd_id") or "").strip(), str(d.get("rd_password") or "").strip()
+    if not L.RD_ID_RE.match(rid):
+        fail("bad RustDesk id")
+    if not L.RD_PW_RE.match(pw):
+        fail("bad RustDesk password (8-64 letters/digits)")
+    node["rd"] = {"id": rid, "password": pw, "version": str(d.get("rd_version") or "")[:20],
+                  "registered_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    touch(node, client_ip)
+    L.node_save(node)
+    online = L.rd_online([rid]).get(rid)
+    print(json.dumps({"ok": True, "online": online, "id": rid}))
+
+
+def direct(client_ip):
+    """«حالتِ IP ثابت»: کامپیوتر می‌گوید روی چه پورتی (ssh و/یا دسترسیِ مستقیمِ RustDesk) از بیرون گوش می‌دهد (۰ = خاموش).
+    سرور نشانی را از IPِ مبدأ می‌گیرد و کلیدِ میزبان را برای آن سنجاق می‌کند تا `pc NAME` اول مستقیم برود."""
+    d = stdin_json()
+    node = verified_node(d)
+    ssh_port, rd_port = int(d.get("ssh_port") or 0), int(d.get("rd_port") or 0)
+    if not (0 <= ssh_port <= 65535 and 0 <= rd_port <= 65535):
+        fail("bad port")
+    touch(node, client_ip)
+    old = node.get("direct")
+    if old:
+        L.unpin_host(old["host"], old["port"])
+    node.pop("direct", None)
+    if ssh_port:
+        host = node.get("last_ip")
+        if not host:
+            fail("the server does not know this computer's address")
+        node["direct"] = {"host": host, "port": ssh_port, "set_by": "computer"}
+        L.pin_host(host, ssh_port, node["host_key"])
+    if rd_port:
+        node["rd_direct_port"] = rd_port
+    else:
+        node.pop("rd_direct_port", None)
+    L.node_save(node)
+    print(json.dumps({"ok": True, "host": node.get("last_ip", ""), "direct": node.get("direct"), "rd_direct_port": rd_port}))
+
+
+def enroll_ctl(client_ip):
+    """ثبتِ یک کنترلر: کلیدِ عمومیِ ssh ِ رایانهٔ مالک (کلیدِ خصوصی هرگز از آن رایانه بیرون نمی‌آید). کلید در pcctl محدود می‌شود
+    (فقط list/ping/rustdesk-exe + پورت‌فورواردِ تونلِ کامپیوترها)؛ و در پس‌زمینه به کامپیوترهای آنلاین هم مجاز می‌شود."""
+    d = stdin_json()
+    key = L.KEY_RE.match(str(d.get("pubkey") or "").strip())
+    if not key:
+        fail("the key must be ssh-ed25519")
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", str(d.get("label") or "controller"))[:40] or "controller"
+    pub = "%s %s" % (key.group(1), key.group(2))
+    cid = None
+    for c in L.controllers():                                    # همان کلید دوباره ثبت شد ⇒ همان شناسه (تکرارپذیر)
+        if c.get("pubkey") == pub:
+            cid = c["id"]
+    if not cid:
+        import secrets
+
+        cid = secrets.token_hex(4)
+    rec = {"id": cid, "label": label, "pubkey": pub, "enrolled_at": time.strftime("%Y-%m-%d %H:%M:%S"), "invite": sys.argv[1],
+           "last_ip": client_ip or ""}
+    L.write_atomic(os.path.join(L.CTL_DIR, cid + ".json"), json.dumps(rec, indent=1))
+    L.sync_ctl_keys()
+    try:                                                         # کلید به کامپیوترهای آنلاین برسد (بی‌صدا؛ شکست مهم نیست)
+        subprocess.Popen([os.path.join(L.HERE, "pc"), "sync-keys"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+    print(json.dumps({"ok": True, "id": cid, "server": L.server_info()}))
+
+
+PC_REQUESTS = {"enroll": enroll, "check": check, "gui": gui, "direct": direct}
+CTL_REQUESTS = {"enroll-ctl": enroll_ctl}
+
+
 def main():
-    if len(sys.argv) != 3:
+    """نقطهٔ ورود: دعوتِ معتبر + درخواستِ مجازِ همان نوعِ دعوت، وگرنه خطا."""
+    if len(sys.argv) not in (3, 4):
         fail("usage")
     invite, request = sys.argv[1], sys.argv[2].strip()
-    inv = read_json(INVITES, {}).get(invite)
+    client_ip = sys.argv[3].strip() if len(sys.argv) == 4 else ""
+    inv = L.read_json(L.INVITES, {}).get(invite)
     if not inv or float(inv.get("expires", 0)) < time.time():
         fail("this setup file has expired - ask for a new one")
-    if request == "enroll":
-        enroll()
-    elif request == "check":
-        check()
-    elif request == "openssh-zip":
-        with open(ZIP, "rb") as fh:
-            sys.stdout.buffer.write(fh.read())
-    else:
+    kind = inv.get("kind", "pc")
+    if kind == "ctl":
+        if request in CTL_REQUESTS:
+            return CTL_REQUESTS[request](client_ip)
         fail("unknown request")
+    if request in PC_REQUESTS:
+        return PC_REQUESTS[request](client_ip)
+    if request == "openssh-zip":
+        return stream_file(L.ZIP_PATH)
+    if request == "rustdesk-exe":
+        return stream_file(L.RD_CLIENT_PATH)
+    fail("unknown request")
 
 
 if __name__ == "__main__":

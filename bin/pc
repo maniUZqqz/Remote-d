@@ -1,223 +1,424 @@
 #!/usr/bin/env python3
-"""pc - the owner's Windows computers as if they were servers (PC Remote, 2026-11-10). Independent of NMarketing.
+"""pc - کامپیوترهای ویندوزیِ مالک مثلِ سرور (PC Remote، نسخهٔ ۲؛ مستقل از NMarketing).
 
-    pc                          the computers and whether their tunnel is up
-    pc invite [HOURS]           a new setup file (PC-Remote-Setup.bat, valid HOURS, default 72) for any number of computers
-    pc revoke ID                cancel an invitation at once (its key and its file in out/); registered computers keep working
-    pc NAME                     an interactive PowerShell on that computer (Administrator)
-    pc NAME run 'COMMAND'       one PowerShell command
-    pc NAME put LOCAL REMOTE    copy a file to it     (REMOTE like C:/Users/QQz/Desktop/x.txt)
-    pc NAME get REMOTE LOCAL    copy a file from it
-    pc remove NAME              forget a computer (its tunnel key stops working)
+    pc                           فهرستِ کامپیوترها (تونل / مستقیم / RustDesk) و دعوت‌ها و کنترلرها
+    pc list [--gui] [--json]     مثلِ بالا؛ --gui رمزِ RustDesk را هم نشان می‌دهد؛ --json خروجیِ ماشینی
+    pc invite [ساعت]             فایلِ راه‌اندازیِ تازهٔ کامپیوتر (PC-Remote-Setup-ID.bat؛ پیش‌فرض ۷۲ ساعت)
+    pc invite-ctl [ساعت]         فایلِ کنترلرِ رایانهٔ مالک (PC-Remote-Controller-ID.bat؛ پیش‌فرض ۷۲ ساعت)
+    pc revoke ID                 دعوت را همان لحظه باطل می‌کند (کلید و فایلش)
+    pc NAME                      PowerShell ِ تعاملی (Administrator): اول مستقیم (اگر IP ثابت ثبت شده)، وگرنه از تونل
+    pc NAME run 'فرمان'          یک فرمانِ PowerShell
+    pc NAME put محلی راه‌دور      فرستادنِ فایل    (راه‌دور مثلِ C:/Users/QQz/Desktop/x.txt)
+    pc NAME get راه‌دور محلی      گرفتنِ فایل
+    pc NAME gui                  شناسه و رمزِ RustDesk ِ آن کامپیوتر (تصویرِ گرافیکی) + راهِ وصل شدن
+    pc NAME rdp [پورت] [--enable] [--launch]   فرمانِ ssh -L برای RDP (ویندوزِ Pro) از راهِ همین تونل
+    pc NAME upgrade [ساعت]       فایلِ راه‌اندازیِ تازه را روی کامپیوتر می‌فرستد و بی‌صدا اجرا می‌کند (برای کامپیوترِ قدیمی)
+    pc add-direct NAME HOST PORT [PORTِ_RUSTDESK]   «حالتِ IP ثابت»: HOST = نشانی یا auto (آخرین IPی که سرور دیده)
+    pc del-direct NAME           حالتِ IP ثابت را برمی‌دارد (فقط تونل)
+    pc sync-keys [NAME]          کلیدِ کنترلرها را روی کامپیوترهای آنلاین مجاز می‌کند
+    pc ctl                       کنترلرهای ثبت‌شده؛    pc ctl-remove ID  حذفِ یک کنترلر
+    pc rd                        وضعیتِ سرورِ RustDesk (سرویس‌ها، پورت‌ها، کلید، ثبت/آنلاین، رلی)
+    pc remove NAME               فراموش کردنِ یک کامپیوتر (کلیدِ تونلش از کار می‌افتد)
 
-Each computer runs PC-Remote-Setup.bat once: it keeps an encrypted reverse tunnel to this server
-(user pcremote, only its own port on 127.0.0.1) and its SSH server listens only on its own 127.0.0.1.
+هر کامپیوتر یک بار PC-Remote-Setup.bat را اجرا می‌کند: یک تونلِ SSH معکوس به این سرور (کاربر pcremote، فقط پورتِ خودش
+روی 127.0.0.1)، sshd ِ ویندوز فقط روی 127.0.0.1 ِ خودش؛ و RustDesk ِ وصل به سرورِ خودمان برای تصویر.
 """
-import base64
 import json
 import os
+import re
 import secrets
-import socket
 import subprocess
 import sys
 import time
 
-BASE = "/opt/pc-remote"
-NODES = os.path.join(BASE, "nodes")
-INVITES = os.path.join(BASE, "invites.json")
-INVITE_DIR = os.path.join(BASE, "invites")
-OUT = os.path.join(BASE, "out")
-TEMPLATE = os.path.join(BASE, "windows", "PC-Remote-Setup.template.bat")
-ZIP_SHA256 = "0ca131f3a78f404dc819a6336606caec0db1663a692ccc3af1e90232706ada54"
-ENROLL_KEYS = "/var/lib/pcenroll/.ssh/authorized_keys"
-TUNNEL_KEYS = "/var/lib/pcremote/.ssh/authorized_keys"
-KNOWN = "/root/.ssh/pc_known_hosts"
-ADMIN = "/root/.ssh/pc_admin"
-HOST_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
-PUBLIC_HOST = "87.107.160.17"
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pcrlib as L  # noqa: E402
 
 
-def read_json(path, default):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
-
-
-def write(path, text, mode=0o600, owner=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
-    os.chmod(tmp, mode)
-    if owner:
-        import pwd
-
-        pw = pwd.getpwnam(owner)
-        os.chown(tmp, pw.pw_uid, pw.pw_gid)
-    os.replace(tmp, path)
-
-
-def nodes():
-    if not os.path.isdir(NODES):
-        return []
-    return [read_json(os.path.join(NODES, f), {}) for f in sorted(os.listdir(NODES)) if f.endswith(".json")]
-
-
-def up(port):
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=3) as s:
-            s.settimeout(3)
-            return s.recv(40).startswith(b"SSH-")
-    except OSError:
-        return False
-
-
+# ---------------------------------------------------------------- کمکی‌ها ---------------------------------------------------
 def node(name):
-    n = read_json(os.path.join(NODES, name + ".json"), None)
+    """کامپیوتر را با نام برمی‌گرداند یا با پیامِ روشن خارج می‌شود."""
+    n = L.node_load(name)
     if not n:
         sys.exit("unknown computer '%s' - see: pc" % name)
     return n
 
 
-def ssh_opts(n):
-    return ["-p", str(n["port"]), "-i", ADMIN, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes",
-            "-o", "UserKnownHostsFile=" + KNOWN, "-o", "ServerAliveInterval=30"]
+def pick_route(n):
+    """بهترین مسیر (برچسب, host, port) یا خروج با پیام."""
+    r = L.routes(n)
+    if not r:
+        sys.exit("%s is not reachable: its tunnel is down (the computer is off, or its internet)%s"
+                 % (n["name"], " and its fixed address does not answer" if n.get("direct") else ""))
+    return r[0]
 
 
-def prune_invites():
-    inv = read_json(INVITES, {})
-    now = time.time()
-    alive = {k: v for k, v in inv.items() if float(v.get("expires", 0)) > now}
-    try:
-        with open(ENROLL_KEYS, encoding="utf-8") as fh:
-            lines = [ln for ln in fh.read().splitlines() if ln.strip()]
-    except OSError:
-        lines = []
-    keep = [ln for ln in lines if any(ln.rstrip().endswith(" pc-invite:%s" % k) for k in alive)]
-    if keep != lines:
-        write(ENROLL_KEYS, "\n".join(keep) + ("\n" if keep else ""), owner="pcenroll")
-    if alive != inv:
-        write(INVITES, json.dumps(alive, indent=1))
-    for f in os.listdir(INVITE_DIR) if os.path.isdir(INVITE_DIR) else []:
-        if f.split(".")[0] not in alive:
-            os.remove(os.path.join(INVITE_DIR, f))
-    for f in os.listdir(OUT) if os.path.isdir(OUT) else []:
-        if f.startswith("PC-Remote-Setup-") and f[len("PC-Remote-Setup-"):].split(".")[0] not in alive:
-            os.remove(os.path.join(OUT, f))
-    return alive
+def stamp(ts):
+    """زمانِ epoch ← «YYYY-MM-DD HH:MM»."""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
 
 
-def cmd_list():
-    alive = prune_invites()
-    rows = nodes()
+def known_hosts_line():
+    """خطِ known_hosts ِ خودِ این سرور (برای فایل‌های راه‌اندازی/کنترلر)."""
+    with open(L.HOST_KEY, encoding="utf-8") as fh:
+        hk = fh.read().split()
+    return "%s %s %s" % (L.known_host_pattern(L.PUBLIC_HOST, L.SSH_PORT), hk[0], hk[1])
+
+
+# ---------------------------------------------------------------- فهرست -----------------------------------------------------
+def cmd_list(args):
+    """فهرستِ کامپیوترها با وضعیتِ تونل/مستقیم/RustDesk؛ --gui رمز را هم می‌گوید؛ --json خروجیِ ماشینی."""
+    alive = L.prune_invites()
+    gui = "--gui" in args
+    rows = L.computers_view(with_secrets=gui)
+    if "--json" in args:
+        print(json.dumps({"server": L.server_info(), "computers": rows}, ensure_ascii=False, indent=1))
+        return
     if not rows:
         print("no computer yet - make a setup file with:  pc invite")
-    for n in rows:
-        print("%-22s port %-6s %-12s user %-12s %s  (Windows: %s)" % (
-            n.get("name"), n.get("port"), "tunnel UP" if up(n.get("port", 0)) else "tunnel down", n.get("user"),
-            n.get("enrolled_at", ""), n.get("windows", "")[:40]))
+    for r in rows:
+        line = "%-22s port %-6s %-12s user %-12s %s  (Windows: %s)" % (
+            r["name"], r["port"], "tunnel UP" if r["tunnel"] else "tunnel down", r["user"], r["enrolled_at"], r["windows"][:40])
+        print(line)
+        if r["direct"]:
+            print("    fixed-IP ssh: %s:%s %s" % (r["direct"]["host"], r["direct"]["port"], "UP" if r["direct"]["up"] else "not reachable"))
+        if r["rd"]:
+            st = {True: "online", False: "offline", None: "?"}[r["rd"]["online"]]
+            extra = ("  password %s" % r["rd"].get("password", "")) if gui else ""
+            dp = ("  direct-IP port %s" % r["rd"]["direct_port"]) if r["rd"].get("direct_port") else ""
+            print("    RustDesk: ID %s %s%s%s" % (r["rd"]["id"], st, extra, dp))
+        else:
+            print("    RustDesk: not set up on this computer (run the new setup file, or: pc %s upgrade)" % r["name"])
     for k, v in alive.items():
-        print("invite %s valid until %s" % (k, time.strftime("%Y-%m-%d %H:%M", time.localtime(float(v["expires"])))))
+        print("invite %s (%s) valid until %s" % (k, v.get("kind", "pc"), stamp(v["expires"])))
+    for c in L.controllers():
+        print("controller %s %s enrolled %s" % (c["id"], c.get("label", ""), c.get("enrolled_at", "")))
 
 
-def cmd_invite(hours):
-    prune_invites()
+# ---------------------------------------------------------------- دعوت‌ها ---------------------------------------------------
+def make_invite(hours, kind):
+    """یک دعوتِ تازه می‌سازد (کلیدِ ssh ِ یک‌بارمصرف، خطِ محدود در pcenroll، رکورد در invites.json) و فایلِ .bat را از قالب پر
+    می‌کند (CRLF). kind = pc | ctl. برمی‌گرداند (مسیرِ فایل، زمانِ انقضا)."""
+    L.prune_invites()
     iid = secrets.token_hex(6)
-    os.makedirs(INVITE_DIR, exist_ok=True)
-    key = os.path.join(INVITE_DIR, iid)
+    os.makedirs(L.INVITE_DIR, exist_ok=True)
+    key = os.path.join(L.INVITE_DIR, iid)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pc-invite-" + iid, "-f", key], check=True)
     with open(key + ".pub", encoding="utf-8") as fh:
         algo, body = fh.read().split()[:2]
-    try:
-        with open(ENROLL_KEYS, encoding="utf-8") as fh:
-            lines = [ln for ln in fh.read().splitlines() if ln.strip()]
-    except OSError:
-        lines = []
-    # the invitation key can only run pc-enroll (as root through a narrow sudo rule); nothing else, no forwarding, no pty
-    lines.append('restrict,command="sudo -n /opt/pc-remote/bin/pc-enroll %s \\"${SSH_ORIGINAL_COMMAND:-none}\\"" %s %s pc-invite:%s'
-                 % (iid, algo, body, iid))
-    write(ENROLL_KEYS, "\n".join(lines) + "\n", owner="pcenroll")
-    inv = read_json(INVITES, {})
+    lines = L.read_lines(L.ENROLL_KEYS)
+    # کلیدِ دعوت فقط pc-enroll را (با sudo، با شناسهٔ دعوت و IPِ مبدأ) می‌تواند اجرا کند؛ نه چیزِ دیگر، نه forwarding، نه pty
+    lines.append('restrict,command="{sudo} {base}/bin/pc-enroll {iid} \\"${{SSH_ORIGINAL_COMMAND:-none}}\\" \\"${{SSH_CLIENT%% *}}\\"" '
+                 '{algo} {body} pc-invite:{iid}'.format(sudo=L.SUDO, base=L.BASE, iid=iid, algo=algo, body=body))
+    L.write_lines(L.ENROLL_KEYS, lines, owner=L.ENROLL_USER)
+    inv = L.read_json(L.INVITES, {})
     expires = time.time() + hours * 3600
-    inv[iid] = {"expires": expires, "created": time.time()}
-    write(INVITES, json.dumps(inv, indent=1))
-    with open(HOST_KEY, encoding="utf-8") as fh:
-        hk = fh.read().split()
+    inv[iid] = {"expires": expires, "created": time.time(), "kind": kind}
+    L.write_atomic(L.INVITES, json.dumps(inv, indent=1))
+    import base64
+
     with open(key, "rb") as fh:
         enroll_b64 = base64.b64encode(fh.read()).decode()
-    with open(TEMPLATE, encoding="utf-8") as fh:
+    with open(L.CTL_TEMPLATE if kind == "ctl" else L.TEMPLATE, encoding="utf-8") as fh:
         t = fh.read()
-    for k, v in {"@@HOST@@": PUBLIC_HOST, "@@KNOWN_HOSTS@@": "%s %s %s" % (PUBLIC_HOST, hk[0], hk[1]),
-                 "@@ENROLL_KEY_B64@@": enroll_b64, "@@ZIP_SHA256@@": ZIP_SHA256,
-                 "@@EXPIRES@@": time.strftime("%Y-%m-%d %H:%M", time.localtime(expires))}.items():
+    subs = {"@@HOST@@": L.PUBLIC_HOST, "@@SSH_PORT@@": str(L.SSH_PORT), "@@KNOWN_HOSTS@@": known_hosts_line(),
+            "@@ENROLL_KEY_B64@@": enroll_b64, "@@ZIP_SHA256@@": L.ZIP_SHA256, "@@RD_HOST@@": L.RD_HOST,
+            "@@RD_PORT@@": str(L.RD_PORT), "@@RD_RELAY@@": str(L.RD_RELAY_PORT), "@@RD_KEY@@": L.rd_key(),
+            "@@RD_EXE@@": L.RD_CLIENT_EXE, "@@RD_SHA256@@": L.RD_CLIENT_SHA256, "@@RD_VERSION@@": L.RD_CLIENT_VERSION,
+            "@@ENROLL_USER@@": L.ENROLL_USER, "@@CTL_USER@@": L.CTL_USER,
+            "@@EXPIRES@@": time.strftime("%Y-%m-%d %H:%M", time.localtime(expires))}
+    for k, v in subs.items():
         t = t.replace(k, v)
-    out = os.path.join(OUT, "PC-Remote-Setup-%s.bat" % iid)
-    write(out, t.replace("\r\n", "\n").replace("\n", "\r\n"), mode=0o600)
+    name = "PC-Remote-%s-%s.bat" % ("Controller" if kind == "ctl" else "Setup", iid)
+    out = os.path.join(L.OUT, name)
+    L.write_atomic(out, t.replace("\r\n", "\n").replace("\n", "\r\n"), mode=0o600)
+    return out, expires
+
+
+def cmd_invite(hours, kind):
+    """`pc invite` / `pc invite-ctl`: فایل را می‌سازد و مسیر و انقضا را چاپ می‌کند."""
+    if kind == "pc" and not L.rd_key():
+        print("warning: the RustDesk server has no key yet (is pc-hbbs running?); the graphical part of the setup will be skipped",
+              file=sys.stderr)
+    out, expires = make_invite(hours, kind)
     print(out)
-    print("valid until %s (any number of computers)" % time.strftime("%Y-%m-%d %H:%M", time.localtime(expires)))
+    print("valid until %s (%s)" % (stamp(expires), "any number of computers" if kind == "pc" else "the owner's own computer"))
 
 
 def cmd_revoke(iid):
-    """An invitation that leaked (or is simply no longer needed): expire it now; prune_invites() then deletes its key from
-    pcenroll's authorized_keys, its key files and its setup file. Computers already registered are not affected (they use
-    their own tunnel key)."""
-    inv = read_json(INVITES, {})
+    """دعوت را همین الان منقضی می‌کند؛ prune_invites کلید و فایلش را پاک می‌کند. کامپیوترهای ثبت‌شده/کنترلرها اثر نمی‌بینند."""
+    inv = L.read_json(L.INVITES, {})
     if iid not in inv:
         sys.exit("unknown invitation '%s' - see: pc" % iid)
     inv[iid]["expires"] = 0
-    write(INVITES, json.dumps(inv, indent=1))
-    prune_invites()
-    print("revoked invitation %s: its key and its setup file no longer work (registered computers are not affected)" % iid)
+    L.write_atomic(L.INVITES, json.dumps(inv, indent=1))
+    L.prune_invites()
+    print("revoked invitation %s: its key and its file no longer work (registered computers/controllers are not affected)" % iid)
+
+
+# ---------------------------------------------------------------- حذف / کنترلر / کلیدها -------------------------------------
+def kill_tunnel(port):
+    """نشستِ sshd ِ تونلِ همین پورت را (آن که روی 127.0.0.1:port گوش می‌دهد) می‌بندد؛ تونلِ کامپیوترهای دیگر دست نمی‌خورد."""
+    r = subprocess.run(["ss", "-ltnpH", "sport = :%d" % int(port)], capture_output=True, text=True)
+    for pid in set(re.findall(r"pid=(\d+)", r.stdout)):
+        try:
+            os.kill(int(pid), 15)
+        except OSError:
+            pass
 
 
 def cmd_remove(name):
+    """فراموش کردنِ یک کامپیوتر: کلیدِ تونل، خطِ known_hosts (تونل و مستقیم)، رکورد؛ تونلِ زنده قطع می‌شود."""
     n = node(name)
     marker = " pc:%s" % n["name"]
-    with open(TUNNEL_KEYS, encoding="utf-8") as fh:
-        lines = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.rstrip().endswith(marker)]
-    write(TUNNEL_KEYS, "\n".join(lines) + ("\n" if lines else ""), owner="pcremote")
-    hk = "[127.0.0.1]:%d " % n["port"]
-    try:
-        with open(KNOWN, encoding="utf-8") as fh:
-            known = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.startswith(hk)]
-        write(KNOWN, "\n".join(known) + ("\n" if known else ""))
-    except OSError:
-        pass
-    os.remove(os.path.join(NODES, n["name"] + ".json"))
-    subprocess.run(["pkill", "-u", "pcremote", "-f", "sshd: pcremote"], capture_output=True)   # drop its live tunnel
+    L.write_lines(L.TUNNEL_KEYS, [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)], owner=L.TUNNEL_USER)
+    L.unpin_host("127.0.0.1", n["port"])
+    if n.get("direct"):
+        L.unpin_host(n["direct"]["host"], n["direct"]["port"])
+    os.remove(os.path.join(L.NODES, n["name"] + ".json"))
+    L.sync_ctl_keys()                                                   # پورتِ حذف‌شده از permitopen ِ کنترلرها برود
+    kill_tunnel(n["port"])                                              # فقط تونلِ زندهٔ همین کامپیوتر را بنداز (نه تونلِ بقیه)
     print("removed %s" % n["name"])
 
 
+def sync_script(lines):
+    """اسکریپتِ PowerShell که کلیدهای کنترلر را در administrators_authorized_keys می‌نشاند (خطوطِ pc-remote-ctl را عوض می‌کند)."""
+    arr = ",".join("'%s'" % ln for ln in lines) if lines else ""
+    return ("$ErrorActionPreference='Stop'\n"
+            "$p = Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys'\n"
+            "$old = @(); if (Test-Path -LiteralPath $p) { $old = @([IO.File]::ReadAllLines($p) | Where-Object { $_.Trim() -and ($_ -notmatch 'pc-remote-ctl') }) }\n"
+            "$new = @(%s)\n"
+            "[IO.File]::WriteAllText($p, ((@($old) + $new) -join \"`n\") + \"`n\", (New-Object Text.UTF8Encoding $false))\n"
+            "Write-Output ('pc-remote-sync-ok ' + $new.Count)\n" % arr)
+
+
+def cmd_sync_keys(only=None):
+    """کلیدهای عمومیِ همهٔ کنترلرها را روی کامپیوترهای قابل‌دسترس مجاز می‌کند. کامپیوترِ خاموش بعداً (با اجرای دوبارهٔ
+    این دستور، یا تنظیمِ تازهٔ خودش) می‌گیرد. خروجی: یک خط برای هر کامپیوتر."""
+    lines = L.ctl_pubkey_lines(include_selftest=bool(only))   # آزمونِ خودکار فقط با نامِ صریحِ کامپیوتر (stand-in) کلید می‌گیرد
+    rc = 0
+    for n in ([node(only)] if only else L.nodes()):
+        if not L.routes(n):
+            print("%-22s skipped (not reachable)" % n["name"])
+            continue
+        code, out = L.ssh_run(n, L.ps_encoded(sync_script(lines)), timeout=90)
+        ok = code == 0 and "pc-remote-sync-ok" in out
+        print("%-22s %s" % (n["name"], "ok (%d controller key(s))" % len(lines) if ok else "FAILED: " + out.strip()[-200:]))
+        rc |= 0 if ok else 1
+    return rc
+
+
+def cmd_ctl():
+    """کنترلرهای ثبت‌شده."""
+    rows = L.controllers()
+    if not rows:
+        print("no controller yet - make its file with:  pc invite-ctl")
+    for c in rows:
+        print("%s  %-24s enrolled %s  last seen %s  from %s" % (c["id"], c.get("label", ""), c.get("enrolled_at", ""),
+                                                                  c.get("last_seen", "-"), c.get("last_ip", "")))
+
+
+def cmd_ctl_remove(cid, push=True):
+    """یک کنترلر را حذف می‌کند: از pcctl و (برای کامپیوترهای قابل‌دسترس) از administrators_authorized_keys؛ --no-push فقط سرور."""
+    p = os.path.join(L.CTL_DIR, os.path.basename(cid) + ".json")
+    if not os.path.exists(p):
+        sys.exit("unknown controller '%s' - see: pc ctl" % cid)
+    os.remove(p)
+    L.sync_ctl_keys()
+    if not push:
+        print("removed controller %s from the server (the computers were not touched)" % cid)
+        return 0
+    print("removed controller %s from the server; pushing the new key list to the computers:" % cid)
+    return cmd_sync_keys()
+
+
+# ---------------------------------------------------------------- IP ثابت ---------------------------------------------------
+def cmd_add_direct(args):
+    """`pc add-direct NAME HOST PORT [PORTِ_RUSTDESK]`: مسیرِ مستقیمِ ssh (و دسترسیِ مستقیمِ IP در RustDesk) برای کامپیوتری با
+    IP ثابت. کلیدِ میزبان برای host:port سنجاق می‌شود؛ از این پس `pc NAME` اول مستقیم می‌رود و اگر جواب نداد از تونل."""
+    if len(args) not in (3, 4):
+        sys.exit("usage: pc add-direct NAME HOST|auto PORT [RUSTDESK_PORT]")
+    n = node(args[0])
+    host = n.get("last_ip") if args[1] == "auto" else args[1]
+    if not host or not L.HOST_RE.match(host):
+        sys.exit("bad host (give an address, or 'auto' once the server has seen this computer)")
+    port = int(args[2])
+    if not 1 <= port <= 65535:
+        sys.exit("bad port")
+    old = n.get("direct")
+    if old:
+        L.unpin_host(old["host"], old["port"])
+    L.pin_host(host, port, n["host_key"])
+    n["direct"] = {"host": host, "port": port, "set_by": "admin"}
+    if len(args) == 4:
+        n["rd_direct_port"] = int(args[3])
+    L.node_save(n)
+    if L.direct_up(n, 5):
+        code, out = L.ssh_run(n, "Write-Output pc-remote-ok", timeout=40, via=("direct", host, port))
+        print("saved; direct %s:%d answers%s" % (host, port, " and the key login works" if "pc-remote-ok" in out else
+                                                 " but the key login failed: " + out.strip()[-160:]))
+    else:
+        print("saved; %s:%d does not answer now (firewall/port?). `pc %s` uses the tunnel until it does." % (host, port, n["name"]))
+
+
+def cmd_del_direct(name):
+    """حالتِ IP ثابت را برمی‌دارد."""
+    n = node(name)
+    if n.get("direct"):
+        L.unpin_host(n["direct"]["host"], n["direct"]["port"])
+    n.pop("direct", None)
+    n.pop("rd_direct_port", None)
+    L.node_save(n)
+    print("%s: only the tunnel from now on" % n["name"])
+
+
+# ---------------------------------------------------------------- تصویر / RDP / ارتقا -----------------------------------------
+def cmd_gui(n):
+    """شناسه و رمزِ RustDesk ِ کامپیوتر و راهِ وصل شدن."""
+    rd = n.get("rd") or {}
+    if not rd.get("id"):
+        sys.exit("%s has no RustDesk yet: run the new setup file on it, or  pc %s upgrade" % (n["name"], n["name"]))
+    st = L.rd_online([rd["id"]]).get(rd["id"])
+    print("RustDesk (graphical) - %s" % n["name"])
+    print("  ID        %s" % rd["id"])
+    print("  password  %s   (permanent; set by the computer itself)" % rd.get("password", "?"))
+    print("  state     %s" % {True: "online (hbbs sees it)", False: "offline", None: "unknown (hbbs did not answer)"}[st])
+    print("  server    ID %s:%d  relay %s:%d  key %s" % (L.RD_HOST, L.RD_PORT, L.RD_HOST, L.RD_RELAY_PORT, L.rd_key() or "(none)"))
+    print("  connect   the owner's PC-Remote-Controller does this with one button; or in RustDesk: Network settings > ID/Relay server"
+          " = %s, Key = the key above; then ID + password" % L.RD_HOST)
+    if n.get("rd_direct_port") and (n.get("direct") or n.get("last_ip")):
+        print("  fixed IP  RustDesk direct-IP: %s:%s (Enable direct IP access is ON on that computer)"
+              % ((n.get("direct") or {}).get("host") or n.get("last_ip"), n["rd_direct_port"]))
+
+
+def cmd_rdp(n, rest):
+    """RDP از راهِ تونل (ویندوزِ Pro). فقط فرمانِ ssh -L را می‌سازد/اجرا می‌کند؛ --enable خودِ RDP را روی کامپیوتر روشن می‌کند
+    (کلیدِ رجیستری؛ پورتِ ۳۳۸۹ همچنان فقط روی 127.0.0.1 است، فایروالِ ویندوز عوض نمی‌شود)."""
+    lp = next((a for a in rest if a.isdigit()), "13389")
+    if "--enable" in rest:
+        script = ("Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -Value 0; "
+                  "Write-Output ('rdp-enabled ' + (Get-Service TermService).Status)")
+        code, out = L.ssh_run(n, L.ps_encoded(script), timeout=60)
+        print(out.strip() or "rc=%d" % code)
+    label, host, port = pick_route(n)
+    here = ["ssh", "-N", "-L", "127.0.0.1:%s:127.0.0.1:3389" % lp] + L.ssh_opts(port) + ["-l", n["user"], host]
+    print("On this server (RDP client must reach this server):\n  " + " ".join(here))
+    print("From the owner's own PC (through this server as jump host; needs the controller key):\n  ssh -N -L 3390:127.0.0.1:3389 "
+          "-J %s@%s%s -i %%LOCALAPPDATA%%\\PCRemoteController\\ctl_key -p %s -l %s 127.0.0.1\n  then: mstsc /v:127.0.0.1:3390"
+          % (L.CTL_USER, L.PUBLIC_HOST, "" if L.SSH_PORT == 22 else ":%d" % L.SSH_PORT, n["port"], n["user"]))
+    if "--launch" in rest:
+        os.execvp("ssh", here)
+
+
+def cmd_upgrade(n, hours):
+    """کامپیوترِ قدیمی را به نسخهٔ تازه می‌رساند: دعوتِ کوتاه می‌سازد، فایلِ راه‌اندازی را می‌فرستد، با یک کارِ یک‌باره (SYSTEM) بی‌صدا
+    اجرا می‌کند (چون تونل در میانهٔ کار می‌پرد و نشستِ ssh می‌میرد)، منتظرِ پایانش می‌ماند و دعوت را باطل می‌کند."""
+    label, host, port = pick_route(n)
+    out, _ = make_invite(hours, "pc")
+    iid = os.path.basename(out)[len("PC-Remote-Setup-"):-4]
+    remote_dir = "C:/ProgramData/PCRemote/upgrade"
+    print("invite %s -> %s" % (iid, n["name"]))
+    L.ssh_run(n, "New-Item -ItemType Directory -Force -Path C:\\ProgramData\\PCRemote\\upgrade | Out-Null")
+    opts = [o if o != "-p" else "-P" for o in L.ssh_opts(port)]
+    subprocess.run(["scp"] + opts + [out, "%s@%s:%s/PC-Remote-Setup.bat" % (n["user"], host, remote_dir)], check=True)
+    script = ("$d='C:\\ProgramData\\PCRemote\\upgrade'; Remove-Item \"$d\\upgrade.log\" -Force -ErrorAction SilentlyContinue; "
+              "$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c \"\"' + $d + '\\PC-Remote-Setup.bat\" setup silent user=%s > \"' + $d + '\\upgrade.log\" 2>&1\"'); "
+              "$pr = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; "
+              "Register-ScheduledTask -TaskName 'PC Remote upgrade' -TaskPath '\\PCRemote\\' -Action $a -Principal $pr -Force | Out-Null; "
+              "Start-ScheduledTask -TaskPath '\\PCRemote\\' -TaskName 'PC Remote upgrade'; Write-Output upgrade-started" % n["user"])
+    code, o = L.ssh_run(n, L.ps_encoded(script), timeout=90)
+    if "upgrade-started" not in o:
+        cmd_revoke(iid)
+        sys.exit("could not start the upgrade: " + o.strip()[-300:])
+    print("started on the computer; waiting (its tunnel restarts in the middle) ...")
+    deadline = time.time() + 20 * 60
+    log = ""
+    while time.time() < deadline:
+        time.sleep(15)
+        code, o = L.ssh_run(n, "Get-Content -Raw C:\\ProgramData\\PCRemote\\upgrade\\upgrade.log", timeout=60)
+        if code == 0:
+            log = o
+            if "PCR-RESULT:" in o:
+                break
+    cmd_revoke(iid)
+    L.ssh_run(n, "Unregister-ScheduledTask -TaskName 'PC Remote upgrade' -TaskPath '\\PCRemote\\' -Confirm:$false -ErrorAction SilentlyContinue; "
+                 "Remove-Item C:\\ProgramData\\PCRemote\\upgrade -Recurse -Force -ErrorAction SilentlyContinue")
+    print(log.strip()[-1500:] or "(no log came back)")
+    ok = "PCR-RESULT: ok" in log
+    print("upgrade %s" % ("finished" if ok else "did not report success"))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- سرورِ RustDesk ---------------------------------------------
+def cmd_rd():
+    """وضعیتِ سرورِ RustDesk: سرویس‌ها، کلید، پورت‌ها/ثبت/آنلاین/رلی (rdproto.doctor)، تعدادِ دستگاه‌های ثبت‌شده."""
+    import rdproto
+
+    prefix = os.environ.get("PCR_UNIT_PREFIX", "pc-")
+    for svc in (prefix + "hbbs", prefix + "hbbr"):
+        r = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True)
+        print("%-9s %s" % (svc, r.stdout.strip() or r.stderr.strip()))
+    print("key       %s" % (L.rd_key() or "(none yet)"))
+    print("server    %s  ID:%d relay:%d" % (L.RD_HOST, L.RD_PORT, L.RD_RELAY_PORT))
+    bad = 0
+    for name, ok, why in rdproto.doctor(L.RD_HOST, L.RD_PORT, L.RD_RELAY_PORT, L.rd_key()):
+        print("%-4s %-22s %s" % ("OK" if ok else "FAIL", name, why))
+        bad += 0 if ok else 1
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------- نقطهٔ ورود -----------------------------------------------
 def main(argv):
+    """پردازشِ آرگومان‌ها (راهنما در بالای فایل)."""
     if not argv:
-        return cmd_list()
-    if argv[0] in ("-h", "--help", "help"):
+        return cmd_list([])
+    a0 = argv[0]
+    if a0 in ("-h", "--help", "help"):
         print(__doc__)
-        return
-    if argv[0] == "invite":
-        return cmd_invite(float(argv[1]) if len(argv) > 1 else 72)
-    if argv[0] == "remove" and len(argv) == 2:
+        return 0
+    if a0 == "list":
+        return cmd_list(argv[1:])
+    if a0 in ("invite", "invite-ctl"):
+        return cmd_invite(float(argv[1]) if len(argv) > 1 else 72, "ctl" if a0 == "invite-ctl" else "pc")
+    if a0 == "remove" and len(argv) == 2:
         return cmd_remove(argv[1])
-    if argv[0] == "revoke" and len(argv) == 2:
+    if a0 == "revoke" and len(argv) == 2:
         return cmd_revoke(argv[1])
-    n = node(argv[0])
-    if not up(n["port"]):
-        sys.exit("the tunnel of %s is down (the computer is off, or its internet)" % n["name"])
+    if a0 == "add-direct":
+        return cmd_add_direct(argv[1:])
+    if a0 == "del-direct" and len(argv) == 2:
+        return cmd_del_direct(argv[1])
+    if a0 == "sync-keys":
+        return cmd_sync_keys(argv[1] if len(argv) > 1 else None)
+    if a0 == "ctl":
+        return cmd_ctl()
+    if a0 == "ctl-remove" and len(argv) in (2, 3):
+        return cmd_ctl_remove(argv[1], push="--no-push" not in argv[2:])
+    if a0 == "rd":
+        return cmd_rd()
+    n = node(a0)
     rest = argv[1:]
+    if rest and rest[0] == "gui":
+        return cmd_gui(n)
+    if rest and rest[0] == "rdp":
+        return cmd_rdp(n, rest[1:])
+    if rest and rest[0] == "upgrade":
+        return cmd_upgrade(n, float(rest[1]) if len(rest) > 1 else 2)
+    label, host, port = pick_route(n)
+    if os.environ.get("PC_VERBOSE"):
+        print("[pc] route: %s %s:%d" % (label, host, port), file=sys.stderr)
     if not rest:
-        os.execvp("ssh", ["ssh"] + ssh_opts(n) + ["-l", n["user"], "-t", "127.0.0.1"])
+        os.execvp("ssh", ["ssh"] + L.ssh_opts(port) + ["-l", n["user"], "-t", host])
     if rest[0] == "run" and len(rest) > 1:
-        os.execvp("ssh", ["ssh"] + ssh_opts(n) + ["-l", n["user"], "127.0.0.1", " ".join(rest[1:])])
+        os.execvp("ssh", ["ssh"] + L.ssh_opts(port) + ["-l", n["user"], host, " ".join(rest[1:])])
     if rest[0] in ("put", "get") and len(rest) == 3:
-        opts = [o if o != "-p" else "-P" for o in ssh_opts(n)]
-        remote = "%s@127.0.0.1:" % n["user"]
+        opts = [o if o != "-p" else "-P" for o in L.ssh_opts(port)]
+        remote = "%s@%s:" % (n["user"], host)
         src, dst = (rest[1], remote + rest[2]) if rest[0] == "put" else (remote + rest[1], rest[2])
         os.execvp("scp", ["scp"] + opts + [src, dst])
     print(__doc__)
-    sys.exit(2)
+    return 2
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]) or 0)

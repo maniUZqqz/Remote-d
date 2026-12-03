@@ -1,0 +1,27 @@
+# PC Remote - RustDesk ID/rendezvous server (hbbs). این قالب را install.sh پر می‌کند (@@...@@) و در /etc/systemd/system می‌گذارد.
+# فقط کلاینت‌هایی با «کلیدِ سرور» وصل می‌شوند (-k _ = کلیدِ همین سرور اجباری). کمِ‌حافظه و سخت‌شده.
+# مجوزِ باینری: AGPL-3.0 (RustDesk Server، نسخهٔ رسمی بدونِ تغییر؛ bin/pins.env)
+[Unit]
+Description=PC Remote - RustDesk ID server (hbbs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=@@RD_USER@@
+Group=@@RD_USER@@
+WorkingDirectory=@@RD_DIR@@
+ExecStart=@@RD_BIN@@/hbbs -p @@RD_PORT@@ -r @@RD_HOST@@:@@RD_RELAY@@ -k _
+Restart=always
+RestartSec=3
+MemoryMax=96M
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=@@RD_DIR@@
+CapabilityBoundingSet=
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

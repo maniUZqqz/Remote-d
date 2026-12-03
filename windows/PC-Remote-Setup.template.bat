@@ -1,27 +1,43 @@
 @echo off
 rem ======================================================================================================
-rem  PC Remote - lets the server's administrator work on THIS computer like on a server (files, commands).
+rem  PC Remote (v2) - lets the server's administrator work on THIS computer like on a server:
+rem    * command line (PowerShell over SSH) + files   - through an encrypted reverse tunnel (works with a changing IP)
+rem    * the graphical desktop (RustDesk, connected ONLY to the owner's own server @@RD_HOST@@)
+rem    * optional "fixed IP" mode: the computer also listens on a port of its own (keys only), off by default.
 rem  Run it once (double-click; Windows asks "Yes" for Administrator rights). Valid until @@EXPIRES@@.
-rem  Nothing is opened to the internet or to the local network: this computer keeps an encrypted tunnel
-rem  to the server (@@HOST@@), and its SSH server listens only on 127.0.0.1 of this computer, keys only.
-rem  Undo everything:  PC-Remote-Setup.bat remove
+rem  Nothing is opened to the internet or to the local network unless you switch on the fixed-IP mode:
+rem  this computer keeps an encrypted tunnel to the server (@@HOST@@), and its SSH server listens only on
+rem  127.0.0.1 of this computer, keys only.
+rem  Undo everything:  PC-Remote-Setup.bat remove       Test without changing anything:  PC-Remote-Setup.bat dryrun
+rem  Options:  setup silent user=NAME | direct ssh=2222 rd=21118 from=1.2.3.4,5.6.7.8 | direct off | panel | guide | remove
 rem  Independent of NMarketing / InstAI - it is for the whole computer.
 rem ======================================================================================================
 setlocal
 set "PCR_SELF=%~f0"
 set "PCR_ARGS=%*"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=[IO.File]::ReadAllText($env:PCR_SELF); $i=$s.IndexOf('#<PS1'+'>'); Invoke-Expression $s.Substring($i)"
-if "%ERRORLEVEL%"=="3" exit /b 0
+set "PCR_RC=%ERRORLEVEL%"
+if "%PCR_RC%"=="3" exit /b 0
 if /i "%~1"=="panel" exit /b 0
 if /i "%~1"=="guide" exit /b 0
+echo %PCR_ARGS% | findstr /i /c:"silent" /c:"dryrun" >nul && exit /b %PCR_RC%
 echo.
 pause
 exit /b 0
 #<PS1>
 $HostName = '@@HOST@@'
+$EnrollUser = '@@ENROLL_USER@@'
+$SshPort = @@SSH_PORT@@
 $KnownHosts = '@@KNOWN_HOSTS@@'
 $EnrollKeyB64 = '@@ENROLL_KEY_B64@@'
 $ZipSha = '@@ZIP_SHA256@@'
+$RdHost = '@@RD_HOST@@'
+$RdPort = @@RD_PORT@@
+$RdRelay = @@RD_RELAY@@
+$RdKey = '@@RD_KEY@@'
+$RdExe = '@@RD_EXE@@'
+$RdSha = '@@RD_SHA256@@'
+$RdVer = '@@RD_VERSION@@'
 $Root = Join-Path $env:ProgramData 'PCRemote'
 $TaskPath = '\PCRemote\'
 $TaskName = 'PC Remote tunnel'
@@ -31,7 +47,21 @@ $AdminKeys = Join-Path $SshData 'administrators_authorized_keys'
 $BlockBegin = '# >>> PC Remote: only through the tunnel to the server'
 $BlockEnd = '# <<< PC Remote'
 $KeyMark = 'pc-remote-admin'
+$CtlMark = 'pc-remote-ctl'
+$RdPath = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+$RdService = 'RustDesk'
+$FwSsh = 'PCRemote-Direct-SSH'
+$FwRd = 'PCRemote-Direct-RustDesk'
 $Utf8 = New-Object Text.UTF8Encoding $false
+
+# ---- the command line: «setup silent user=NAME», «direct ssh=2222 rd=21118», «dryrun» ... (PCR_ARGS comes from the .bat part)
+$Tokens = @("$env:PCR_ARGS".Trim() -split '\s+' | Where-Object { $_ })
+$DryRun = ($Tokens -contains 'dryrun')
+$Silent = ($Tokens -contains 'silent')
+$Opt = @{}
+foreach ($t in $Tokens) { if ($t -match '^([a-z-]+)=(.*)$') { $Opt[$Matches[1]] = $Matches[2] } }
+$Cmd = $Tokens | Where-Object { $_ -notmatch '=' -and $_ -ne 'dryrun' -and $_ -ne 'silent' -and $_ -ne 'off' } | Select-Object -First 1
+$DirectOff = ($Tokens -contains 'off')
 
 # The guide/interface (a Persian HTML page; the console garbles Persian, a page does not).
 $GuideTemplate = @'
@@ -54,17 +84,22 @@ ol{margin:4px 0 0;padding-inline-start:20px}
 .foot{color:#7b818a;font-size:12px;margin-top:20px}
 </style></head><body><div class="wrap">
 <h1>راهنمای دسترسی از راه دور — PC Remote</h1>
-<div class="sub">این کامپیوتر از راهِ یک تونلِ رمزشده به سرور وصل می‌شود تا مدیر مثلِ یک سرور (VPS) به آن دسترسی داشته باشد.</div>
+<div class="sub">این کامپیوتر از راهِ یک تونلِ رمزشده به سرور وصل می‌شود تا مدیر مثلِ یک سرور (VPS) به آن دسترسی داشته باشد؛ هم خطِ فرمان، هم تصویرِ گرافیکی.</div>
 <div><span class="badge @@BC@@">@@BADGE@@</span> &nbsp; @@BADGEDESC@@</div>
 <div class="card"><div class="k">نامِ این کامپیوتر روی سرور (شناسه برای اتصال)</div><div class="v">@@NAME@@</div></div>
-<div class="card"><div class="k">مدیر چطور وصل می‌شود</div>
-<div>روی سرور، با دستورِ <code>pc @@NAME@@</code> یک محیطِ کاملِ مدیریتی (PowerShell با دسترسیِ Administrator) روی همین کامپیوتر باز می‌شود؛ و با <code>pc @@NAME@@ put</code> / <code>get</code> فایل رد و بدل می‌شود. از طرفِ شما کاری لازم نیست.</div></div>
+<div class="card"><div class="k">خطِ فرمان و فایل</div>
+<div>روی سرور، با دستورِ <code>pc @@NAME@@</code> یک محیطِ کاملِ مدیریتی (PowerShell با دسترسیِ Administrator) روی همین کامپیوتر باز می‌شود؛ و با <code>pc @@NAME@@ put</code> / <code>get</code> فایل رد و بدل می‌شود. از طرفِ شما کاری لازم نیست. کامپیوترِ مالک (برنامهٔ «PC-Remote-Controller») هم از راهِ همان سرور وصل می‌شود.</div></div>
+<div class="card"><div class="k">تصویرِ گرافیکی (RustDesk)</div>
+<div>وضعیت: <b>@@RDSTATE@@</b> · شناسه: <span class="v" style="font-size:16px">@@RDID@@</span><br>
+فقط به سرورِ خودِ مالک وصل می‌شود (نه سرورِ عمومیِ RustDesk) و فقط با «رمزِ دائمی» که روی همین کامپیوتر ساخته شده و فقط نزدِ مدیر است؛ برای همین رمز اینجا نوشته نمی‌شود. اگر کسی وصل شود، پنجرهٔ RustDesk آن را نشان می‌دهد.</div></div>
+<div class="card"><div class="k">حالتِ IP ثابت (اختیاری، پیش‌فرض خاموش)</div>
+<div>@@DIRECT@@</div></div>
 <div class="card"><div class="k">رمز و امنیت</div>
-<div>اتصال فقط با «کلیدِ رمزنگاری» است، نه رمزِ عبور — پس چیزی برای به‌خاطر سپردن نیست. هیچ دری به اینترنت یا شبکهٔ محلی باز نمی‌شود؛ فقط همین کامپیوتر به سرور وصل می‌شود. سرویسِ داخلیِ SSH: <b>@@SSHD@@</b> · تونل: <b>@@TASK@@</b>.</div></div>
+<div>اتصالِ خطِ فرمان فقط با «کلیدِ رمزنگاری» است، نه رمزِ عبور — پس چیزی برای به‌خاطر سپردن نیست. اگر «حالتِ IP ثابت» خاموش باشد هیچ دری به اینترنت یا شبکهٔ محلی باز نمی‌شود؛ فقط همین کامپیوتر به سرور وصل می‌شود. سرویسِ داخلیِ SSH: <b>@@SSHD@@</b> · تونل: <b>@@TASK@@</b>.</div></div>
 <div class="card"><div class="k">اگر وصل نشد (عیب‌یابی)</div>
 <ol><li>اینترنتِ این کامپیوتر روشن باشد.</li><li>یکی دو دقیقه صبر کنید؛ تونل خودش دوباره تلاش می‌کند.</li><li>اگر باز نشد، همین فایل (<code>PC-Remote-Setup.bat</code>) را دوباره اجرا کنید.</li><li>لاگِ اتصال: <code>@@LOG@@</code></li></ol>@@ERR@@</div>
 <div class="card"><div class="k">قطعِ کاملِ دسترسی</div>
-<div>فایلِ <code>PC-Remote-Setup.bat</code> را با گزینهٔ <code>remove</code> اجرا کنید (خطِ فرمان: <code>PC-Remote-Setup.bat remove</code>). همه‌چیز — تونل، کلید و سرویس — برداشته می‌شود.</div></div>
+<div>فایلِ <code>PC-Remote-Setup.bat</code> را با گزینهٔ <code>remove</code> اجرا کنید (خطِ فرمان: <code>PC-Remote-Setup.bat remove</code>). همه‌چیز — تونل، کلید، سرویس، قاعدهٔ فایروال و RustDesk ِ نصب‌شده توسطِ همین برنامه — برداشته می‌شود.</div></div>
 <div class="foot">این صفحه هنگامِ اجرای فایل ساخته شد · @@WHEN@@ · یک نسخه هم روی دسکتاپِ عمومی هست.</div>
 </div></body></html>
 '@
@@ -73,17 +108,100 @@ function Say($m) { Write-Host $m }
 
 function Esc($s) { return ([string]$s).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;') }
 
+# ---------------------------------------------------------------- dry-run aware helpers (every change goes through these) -----
+function Dry($what) { Say ('[dry-run] ' + $what) }
+
+function W-Text($path, $text, $enc) {
+    # writes a text file (or, in dry-run, only says so)
+    if ($DryRun) { Dry ('write ' + $path + ' (' + ([string]$text).Length + ' chars)'); return }
+    [IO.File]::WriteAllText($path, $text, $enc)
+}
+
+function W-Bytes($path, $bytes) {
+    if ($DryRun) { Dry ('write ' + $path + ' (' + $bytes.Length + ' bytes)'); return }
+    [IO.File]::WriteAllBytes($path, $bytes)
+}
+
+function Mk-Dir($path) {
+    if ($DryRun) { Dry ('create folder ' + $path); return }
+    New-Item -ItemType Directory -Force -Path $path | Out-Null
+}
+
+function Rm-It($path) {
+    if ($DryRun) { Dry ('delete ' + $path); return }
+    Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Svc($action, $name) {
+    # Start | Stop | Restart | Auto | Manual a Windows service
+    if ($DryRun) { Dry ($action + ' service ' + $name); return }
+    switch ($action) {
+        'Start'   { Start-Service $name -ErrorAction SilentlyContinue }
+        'Stop'    { Stop-Service $name -Force -ErrorAction SilentlyContinue }
+        'Restart' { Restart-Service $name -Force -ErrorAction SilentlyContinue }
+        'Auto'    { Set-Service $name -StartupType Automatic -ErrorAction SilentlyContinue }
+        'Manual'  { Set-Service $name -StartupType Manual -ErrorAction SilentlyContinue }
+    }
+}
+
+function Fw-Rule($name, $display, $port, $from) {
+    # an inbound TCP allow rule for ONE port, optionally only from the given addresses (comma list)
+    if ($DryRun) { Dry ('firewall rule ' + $name + ': inbound TCP ' + $port + $(if ($from) { ' only from ' + $from } else { ' from anywhere' })); return }
+    Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+    $p = @{ Name = $name; DisplayName = $display; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = $port; Action = 'Allow'; Profile = 'Any' }
+    if ($from) { $p.RemoteAddress = @($from -split ',') }
+    New-NetFirewallRule @p | Out-Null
+}
+
+function Fw-Remove($name) {
+    if ($DryRun) { Dry ('remove firewall rule ' + $name); return }
+    Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+}
+
 function Node-Info {
     $p = Join-Path $Root 'node.json'
     if (Test-Path -LiteralPath $p) { try { return (Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {} }
     return $null
 }
 
+function Rd-Info {
+    # what this computer knows about its own RustDesk: {id, password, version, installed_by_us}
+    $p = Join-Path $Root 'rd.json'
+    if (Test-Path -LiteralPath $p) { try { return (Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {} }
+    return $null
+}
+
+function Get-Settings {
+    # the fixed-IP choices that survive a re-run: {direct_ssh, direct_rd, allow_from}
+    $s = @{ direct_ssh = 0; direct_rd = 0; allow_from = '' }
+    $p = Join-Path $Root 'settings.json'
+    if (Test-Path -LiteralPath $p) {
+        try { $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json; $s.direct_ssh = [int]$j.direct_ssh; $s.direct_rd = [int]$j.direct_rd; $s.allow_from = [string]$j.allow_from } catch {}
+    }
+    return $s
+}
+
+function Save-Settings($s) {
+    W-Text (Join-Path $Root 'settings.json') ($s | ConvertTo-Json -Compress) $Utf8
+}
+
 function Local-Health {
     $svc = Get-Service sshd -ErrorAction SilentlyContinue
     $task = $null
     try { $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
-    return @{ sshd = ($svc -and $svc.Status -eq 'Running'); tunnel = [bool]$task }
+    $rd = Get-Service $RdService -ErrorAction SilentlyContinue
+    return @{ sshd = ($svc -and $svc.Status -eq 'Running'); tunnel = [bool]$task; rustdesk = ($rd -and $rd.Status -eq 'Running') }
+}
+
+function Direct-Text {
+    # one line for the guide: what the fixed-IP mode is right now
+    $s = Get-Settings
+    if (-not $s.direct_ssh -and -not $s.direct_rd) { return 'خاموش. (تنها راهِ ورود، تونلِ رمزشده به سرور است؛ برای IP ثابت: PC-Remote-Setup.bat direct ssh=2222 rd=21118)' }
+    $t = @()
+    if ($s.direct_ssh) { $t += ('SSH روی پورتِ ' + $s.direct_ssh + ' (فقط با کلید)') }
+    if ($s.direct_rd) { $t += ('RustDesk مستقیم روی پورتِ ' + $s.direct_rd) }
+    $f = $(if ($s.allow_from) { ' · فقط از: ' + $s.allow_from } else { ' · از هر آدرس' })
+    return ('روشن: ' + ($t -join ' و ') + $f)
 }
 
 function Write-GuideFile($status, $name, $errMsg) {
@@ -97,15 +215,20 @@ function Write-GuideFile($status, $name, $errMsg) {
     }
     $err = ''
     if ($errMsg) { $err = '<div class="errbox">' + (Esc $errMsg) + '</div>' }
+    $ri = Rd-Info
+    $rdid = $(if ($ri -and $ri.id) { [string]$ri.id } else { '—' })
+    $rdst = $(if ($h.rustdesk) { 'روشن' } else { 'خاموش یا نصب نشده' })
     $html = $GuideTemplate.
         Replace('@@BC@@', $bc).Replace('@@BADGE@@', $bt).Replace('@@BADGEDESC@@', $bd).
         Replace('@@NAME@@', (Esc $name)).
+        Replace('@@RDID@@', (Esc $rdid)).Replace('@@RDSTATE@@', $rdst).Replace('@@DIRECT@@', (Esc (Direct-Text))).
         Replace('@@SSHD@@', $(if ($h.sshd) { 'روشن' } else { 'خاموش' })).
         Replace('@@TASK@@', $(if ($h.tunnel) { 'فعال' } else { 'نیست' })).
         Replace('@@LOG@@', (Esc (Join-Path $Root 'tunnel.log'))).
         Replace('@@ERR@@', $err).
         Replace('@@WHEN@@', (Get-Date).ToString('yyyy-MM-dd HH:mm'))
     $guide = Join-Path $Root 'guide.html'
+    if ($DryRun) { Dry ('write the guide page ' + $guide + ' and the public copy'); return $guide }
     try { [IO.File]::WriteAllText($guide, $html, $Utf8) } catch { $guide = $null }
     # C:\ProgramData\PCRemote is locked to admins, so the user's browser can't open guide.html there (2026-11-11 «باز نمیشد»).
     # The copy on the Public Desktop is readable by everyone — return THAT so Open-Guide shows a page the browser can open.
@@ -116,7 +239,7 @@ function Write-GuideFile($status, $name, $errMsg) {
 
 function Open-Guide($status, $name, $errMsg) {
     $g = Write-GuideFile $status $name $errMsg
-    if ($g) { try { Start-Process $g } catch {} }
+    if ($g -and -not $DryRun -and -not $Silent) { try { Start-Process $g } catch {} }
 }
 
 function Set-AutoStart($on) {
@@ -133,6 +256,7 @@ function Set-AutoStart($on) {
 
 function Build-Folder {
     $dir = Join-Path $env:PUBLIC 'Desktop\PC Remote'
+    if ($DryRun) { Dry ('build the folder ' + $dir + ' (setup copy, PC Remote.bat, guide, readme)'); return $dir }
     try {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         Copy-Item -LiteralPath $env:PCR_SELF -Destination (Join-Path $dir 'PC-Remote-Setup.bat') -Force
@@ -182,10 +306,11 @@ function Show-Panel {
     $name = if ($ni) { [string]$ni.name } else { '-' }
     $fg = [Drawing.Color]::FromArgb(230, 232, 238)
     $muted = [Drawing.Color]::FromArgb(154, 160, 166)
+    $st = Get-Settings
 
     $f = New-Object Windows.Forms.Form
     $f.Text = 'PC Remote'
-    $f.ClientSize = New-Object Drawing.Size(540, 500)
+    $f.ClientSize = New-Object Drawing.Size(540, 700)
     $f.StartPosition = 'CenterScreen'
     $f.RightToLeft = 'Yes'
     $f.RightToLeftLayout = $true
@@ -197,7 +322,7 @@ function Show-Panel {
     PL $f 'PC Remote - دسترسی از راه دور' 18 14 500 13 $true $fg | Out-Null
     $status = PL $f '' 18 46 500 11 $false $fg
     $idlbl = PL $f '' 18 76 500 11 $true ([Drawing.Color]::FromArgb(103, 168, 245))
-
+    $rdlbl = PL $f '' 18 104 500 10 $false $muted
     $refresh = {
         $h = Local-Health
         if ($h.sshd -and $h.tunnel) {
@@ -211,28 +336,66 @@ function Show-Panel {
             $status.ForeColor = [Drawing.Color]::FromArgb(249, 138, 138)
         }
         $idlbl.Text = 'شناسهٔ این کامپیوتر روی سرور:  ' + $name
+        $ri = Rd-Info
+        $rdlbl.Text = 'تصویر (RustDesk): ' + $(if ($h.rustdesk) { 'روشن' } else { 'خاموش/نصب نشده' }) + $(if ($ri -and $ri.id) { '   ·   شناسه ' + $ri.id } else { '' })
     }
     & $refresh
 
-    PL $f 'کنترل' 18 116 300 10 $true $muted | Out-Null
-    PB $f 'راه‌اندازی / تعمیر' 18 142 250 { Start-Process $env:PCR_SELF -ArgumentList 'setup' } | Out-Null
-    PB $f 'نمایش راهنما' 280 142 240 { Open-Guide 'local' $name $null } | Out-Null
-    PB $f 'وصل کن (الان)' 18 188 250 { Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; & $refresh } | Out-Null
-    PB $f 'قطع کن (الان)' 280 188 240 { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; & $refresh } | Out-Null
+    PL $f 'کنترل' 18 142 300 10 $true $muted | Out-Null
+    PB $f 'راه‌اندازی / تعمیر' 18 168 250 { Start-Process $env:PCR_SELF -ArgumentList 'setup' } | Out-Null
+    PB $f 'نمایش راهنما' 280 168 240 { Open-Guide 'local' $name $null } | Out-Null
+    PB $f 'وصل کن (الان)' 18 214 250 { Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; & $refresh } | Out-Null
+    PB $f 'قطع کن (الان)' 280 214 240 { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; & $refresh } | Out-Null
 
-    PL $f 'تنظیمات' 18 240 300 10 $true $muted | Out-Null
+    PL $f 'تنظیمات' 18 266 300 10 $true $muted | Out-Null
     $auto = New-Object Windows.Forms.CheckBox
     $auto.Text = 'با روشن شدنِ ویندوز خودش وصل شود'
-    $auto.Location = New-Object Drawing.Point(18, 268)
+    $auto.Location = New-Object Drawing.Point(18, 294)
     $auto.Size = New-Object Drawing.Size(500, 26)
     $auto.ForeColor = $fg
     try { $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; $auto.Checked = ($t -and $t.State -ne 'Disabled') } catch {}
     $auto.Add_Click({ [void](Set-AutoStart $auto.Checked); & $refresh })
     $f.Controls.Add($auto)
-    PL $f ('سرور:  ' + $HostName) 18 300 500 9 $false $muted | Out-Null
+    PL $f ('سرور:  ' + $HostName) 18 324 500 9 $false $muted | Out-Null
 
-    PL $f 'حذف' 18 340 300 10 $true $muted | Out-Null
-    $rm = PB $f 'قطعِ کاملِ دسترسی (حذف)' 18 366 500 {
+    PL $f 'حالتِ IP ثابت (اختیاری؛ پیش‌فرض خاموش)' 18 362 500 10 $true $muted | Out-Null
+    $cSsh = New-Object Windows.Forms.CheckBox
+    $cSsh.Text = 'SSH روی پورتِ'
+    $cSsh.Location = New-Object Drawing.Point(18, 392); $cSsh.Size = New-Object Drawing.Size(250, 26); $cSsh.ForeColor = $fg
+    $cSsh.Checked = ($st.direct_ssh -gt 0)
+    $f.Controls.Add($cSsh)
+    $tSsh = New-Object Windows.Forms.TextBox
+    $tSsh.Location = New-Object Drawing.Point(280, 392); $tSsh.Size = New-Object Drawing.Size(110, 26)
+    $tSsh.Text = $(if ($st.direct_ssh -gt 0) { [string]$st.direct_ssh } else { '2222' })
+    $f.Controls.Add($tSsh)
+    $cRd = New-Object Windows.Forms.CheckBox
+    $cRd.Text = 'RustDesk مستقیم روی پورتِ'
+    $cRd.Location = New-Object Drawing.Point(18, 424); $cRd.Size = New-Object Drawing.Size(250, 26); $cRd.ForeColor = $fg
+    $cRd.Checked = ($st.direct_rd -gt 0)
+    $f.Controls.Add($cRd)
+    $tRd = New-Object Windows.Forms.TextBox
+    $tRd.Location = New-Object Drawing.Point(280, 424); $tRd.Size = New-Object Drawing.Size(110, 26)
+    $tRd.Text = $(if ($st.direct_rd -gt 0) { [string]$st.direct_rd } else { '21118' })
+    $f.Controls.Add($tRd)
+    PL $f 'فقط از این آدرس‌ها (خالی = همه؛ با ویرگول جدا کنید):' 18 456 500 9 $false $muted | Out-Null
+    $tFrom = New-Object Windows.Forms.TextBox
+    $tFrom.Location = New-Object Drawing.Point(18, 482); $tFrom.Size = New-Object Drawing.Size(500, 26)
+    $tFrom.Text = [string]$st.allow_from
+    $f.Controls.Add($tFrom)
+    PB $f 'اعمالِ حالتِ IP ثابت' 18 516 500 {
+        $ssh = 0; $rd = 0
+        if ($cSsh.Checked) { [void][int]::TryParse($tSsh.Text, [ref]$ssh) }
+        if ($cRd.Checked) { [void][int]::TryParse($tRd.Text, [ref]$rd) }
+        if (($cSsh.Checked -and ($ssh -lt 1 -or $ssh -gt 65535)) -or ($cRd.Checked -and ($rd -lt 1 -or $rd -gt 65535))) {
+            [void][Windows.Forms.MessageBox]::Show('شمارهٔ پورت باید بین ۱ تا ۶۵۵۳۵ باشد.', 'PC Remote'); return
+        }
+        $r = Apply-Direct $ssh $rd $tFrom.Text.Trim()
+        [void][Windows.Forms.MessageBox]::Show($(if ($r) { 'انجام شد.' } else { 'انجام نشد؛ پیامِ خطا در لاگِ برنامه است.' }), 'PC Remote')
+        & $refresh
+    } | Out-Null
+
+    PL $f 'حذف' 18 572 300 10 $true $muted | Out-Null
+    $rm = PB $f 'قطعِ کاملِ دسترسی (حذف)' 18 598 500 {
         if ([Windows.Forms.MessageBox]::Show('همهٔ دسترسی از راه دور برداشته شود؟', 'PC Remote', [Windows.Forms.MessageBoxButtons]::YesNo) -eq [Windows.Forms.DialogResult]::Yes) {
             Start-Process $env:PCR_SELF -ArgumentList 'remove'
             $f.Close()
@@ -240,9 +403,10 @@ function Show-Panel {
     }
     $rm.BackColor = [Drawing.Color]::FromArgb(74, 30, 30)
 
-    PB $f 'تازه‌سازی وضعیت' 18 420 250 { & $refresh } | Out-Null
-    PB $f 'بستن' 280 420 240 { $f.Close() } | Out-Null
+    PB $f 'تازه‌سازی وضعیت' 18 646 250 { & $refresh } | Out-Null
+    PB $f 'بستن' 280 646 240 { $f.Close() } | Out-Null
 
+    if ($DryRun -or $Silent) { Dry 'would show the control panel here'; $f.Dispose(); return 0 }
     [void]$f.ShowDialog()
     return 0
 }
@@ -268,6 +432,7 @@ function Lock-Down($path) {
     # if any other account appears in its ACL. ssh-keygen gives the user who runs setup an explicit (M) entry on the new
     # key, and /grant:r alone keeps that entry - the 11/12 fix set the owner but left it, so the tunnel still failed.
     # Hence: owner first, then /reset (drops every explicit entry), grant the two, then drop the inherited ones.
+    if ($DryRun) { Dry ('lock down ' + $path + ' (owner Administrators; only Administrators + SYSTEM)'); return }
     $null = & icacls.exe $path /setowner '*S-1-5-32-544'
     $null = & icacls.exe $path /reset
     if (Test-Path -LiteralPath $path -PathType Container) {
@@ -284,6 +449,7 @@ function Lock-Down($path) {
 
 function Run-Native($exe, $argLine, $stdinFile) {
     # Start-Process + files: binary-safe and no PowerShell 5.1 stderr surprises
+    if ($DryRun) { Dry ('run ' + $exe + ' ' + ($argLine -replace '--password "[^"]*"', '--password "***"')); return @{ Code = 0; Out = ''; Err = '' } }
     $out = Join-Path $Root ('run-' + [guid]::NewGuid().ToString('N') + '.out')
     $err = $out + '.err'
     $p = @{ FilePath = $exe; ArgumentList = $argLine; NoNewWindow = $true; Wait = $true; PassThru = $true;
@@ -297,37 +463,79 @@ function Run-Native($exe, $argLine, $stdinFile) {
     return @{ Code = $proc.ExitCode; Out = $o; Err = $e }
 }
 
+function Use-InviteKey($on) {
+    # the invitation key (inside this file) is on disk only while a request to the server needs it; Lock-Down = Administrators + SYSTEM only
+    $ek = Join-Path $Root 'enroll_key'
+    if ($on) {
+        if (Test-Path -LiteralPath $ek) { return $false }
+        W-Bytes $ek ([Convert]::FromBase64String($EnrollKeyB64))
+        Lock-Down $ek
+        return $true
+    }
+    Rm-It $ek
+}
+
 function Ssh-Args($request) {
-    return ('-i "{0}" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={1}" pcenroll@{2} {3}' -f `
-            (Join-Path $Root 'enroll_key'), (Join-Path $Root 'known_hosts'), $HostName, $request)
+    return ('-i "{0}" -p {4} -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={1}" {5}@{2} {3}' -f `
+            (Join-Path $Root 'enroll_key'), (Join-Path $Root 'known_hosts'), $HostName, $request, $SshPort, $EnrollUser)
+}
+
+function Dry-Reply($request) {
+    # a made-up answer so the dry-run can walk through every step
+    switch ($request) {
+        'enroll' { return [pscustomobject]@{ ok = $true; name = 'dryrun-pc'; port = 22399; host = $HostName; tunnel_user = 'pcremote';
+                   admin_pubkey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN';
+                   ctl_pubkeys = @('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN pc-remote-ctl:dryrun');
+                   client_ip = '203.0.113.7'; rd = [pscustomobject]@{ rd_key = $RdKey } } }
+        'gui'    { return [pscustomobject]@{ ok = $true; online = $true; id = 'dry' } }
+        'direct' { return [pscustomobject]@{ ok = $true; host = '203.0.113.7' } }
+        default  { return [pscustomobject]@{ ok = $true; message = 'dry-run' } }
+    }
 }
 
 function Ask-Server($request, $body) {
+    if ($DryRun) {
+        $shown = ($body | ConvertTo-Json -Compress) -replace '"(tunnel_pubkey|rd_password)":"[^"]*"', '"$1":"..."'
+        Dry ('ask the server (ssh ' + $EnrollUser + '@' + $HostName + ':' + $SshPort + '): ' + $request + ' ' + $shown)
+        return (Dry-Reply $request)
+    }
     $ssh = Find-Tool 'ssh.exe'
     if (-not $ssh) { throw 'this Windows has no ssh.exe (OpenSSH client): Settings > Apps > Optional features > add "OpenSSH Client"' }
     $in = Join-Path $Root 'request.json'
     [IO.File]::WriteAllText($in, ($body | ConvertTo-Json -Compress), $Utf8)
-    $r = Run-Native $ssh (Ssh-Args $request) $in
-    Remove-Item -LiteralPath $in -Force -ErrorAction SilentlyContinue
+    $madeKey = Use-InviteKey $true
+    try { $r = Run-Native $ssh (Ssh-Args $request) $in }
+    finally { Remove-Item -LiteralPath $in -Force -ErrorAction SilentlyContinue; if ($madeKey) { Use-InviteKey $false } }
     $line = $r.Out -split "`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1
     if (-not $line) { throw ('the server did not answer: ' + ($r.Err + ' ' + $r.Out).Trim()) }
     return ($line | ConvertFrom-Json)
 }
 
+function Fetch-FromServer($request, $dest) {
+    # a binary file over the same SSH channel (stdout -> file)
+    $ssh = Find-Tool 'ssh.exe'
+    if (-not $ssh) { throw 'this Windows has no ssh.exe (OpenSSH client): Settings > Apps > Optional features > add "OpenSSH Client"' }
+    if ($DryRun) { Dry ('fetch ' + $request + ' from the server into ' + $dest); return }
+    $madeKey = Use-InviteKey $true
+    try { $null = Start-Process -FilePath $ssh -ArgumentList (Ssh-Args $request) -NoNewWindow -Wait -RedirectStandardOutput $dest -RedirectStandardError ($dest + '.err') }
+    finally { Remove-Item -LiteralPath ($dest + '.err') -Force -ErrorAction SilentlyContinue; if ($madeKey) { Use-InviteKey $false } }
+}
+
 function Ensure-Sshd {
     if (Get-Service sshd -ErrorAction SilentlyContinue) {
-        Say '[1/6] OpenSSH server: already installed'
+        Say '[1/8] OpenSSH server: already installed'
+    } elseif ($DryRun) {
+        Say '[1/8] OpenSSH server: not installed'
+        Dry 'add the Windows feature OpenSSH.Server (or, if Windows cannot, unpack the package fetched from the server into Program Files\OpenSSH)'
+        return
     } else {
-        Say '[1/6] OpenSSH server: adding the Windows feature (may take a few minutes) ...'
+        Say '[1/8] OpenSSH server: adding the Windows feature (may take a few minutes) ...'
         try { $null = Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop }
         catch { Say ('    Windows could not add it: ' + $_.Exception.Message) }
         if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
             Say '    taking the copy from the server instead ...'
-            $ssh = Find-Tool 'ssh.exe'
-            if (-not $ssh) { throw 'this Windows has no ssh.exe (OpenSSH client): Settings > Apps > Optional features > add "OpenSSH Client"' }
             $zip = Join-Path $Root 'OpenSSH-Win64.zip'
-            $null = Start-Process -FilePath $ssh -ArgumentList (Ssh-Args 'openssh-zip') -NoNewWindow -Wait `
-                    -RedirectStandardOutput $zip -RedirectStandardError ($zip + '.err')
+            Fetch-FromServer 'openssh-zip' $zip
             if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $ZipSha.ToUpper()) { throw 'the OpenSSH package from the server is damaged' }
             $tmp = Join-Path $Root 'openssh-unzip'
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -340,13 +548,16 @@ function Ensure-Sshd {
         }
         if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw 'the OpenSSH server could not be installed' }
     }
-    Set-Service sshd -StartupType Automatic
-    Start-Service sshd
+    Svc 'Auto' 'sshd'
+    Svc 'Start' 'sshd'
+    if ($DryRun) { return }
     for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $SshdConfig); $i++) { Start-Sleep -Seconds 1 }
     if (-not (Test-Path -LiteralPath $SshdConfig)) { throw "sshd did not write $SshdConfig" }
 }
 
-function Configured-Text($lines) {
+function Configured-Text($lines, $directPort) {
+    # our block goes first (sshd uses the first value of a keyword); the old ListenAddress lines are commented out.
+    # $directPort > 0: the fixed-IP mode, an extra «ListenAddress 0.0.0.0:PORT» (keys only stays in force: no passwords)
     $keep = New-Object System.Collections.Generic.List[string]
     $skip = $false
     foreach ($ln in $lines) {
@@ -356,17 +567,28 @@ function Configured-Text($lines) {
         if ($t -match '^(?i)listenaddress\s') { $ln = '#PCR# ' + $ln }
         $keep.Add($ln)
     }
-    $block = @($BlockBegin, 'ListenAddress 127.0.0.1', 'PasswordAuthentication no', 'PubkeyAuthentication yes',
-               'PermitEmptyPasswords no', $BlockEnd)
+    while ($keep.Count -gt 0 -and -not $keep[$keep.Count - 1].Trim()) { $keep.RemoveAt($keep.Count - 1) }   # no blank line piles up at each run
+    $block = @($BlockBegin, 'ListenAddress 127.0.0.1')
+    if ($directPort -gt 0) { $block += ('ListenAddress 0.0.0.0:' + $directPort) }
+    $block += @('PasswordAuthentication no', 'PubkeyAuthentication yes', 'PermitEmptyPasswords no', 'KbdInteractiveAuthentication no', $BlockEnd)
     return ((@($block) + @($keep)) -join "`n") + "`n"
 }
 
-function Configure-Sshd {
-    Say '[2/6] OpenSSH server: only on 127.0.0.1 of this computer, keys only'
+function Configure-Sshd($directPort) {
+    if ($directPort -gt 0) { Say ('[2/8] OpenSSH server: 127.0.0.1 + the fixed-IP port ' + $directPort + ', keys only') }
+    else { Say '[2/8] OpenSSH server: only on 127.0.0.1 of this computer, keys only' }
+    if ($DryRun) {
+        Dry ('back up ' + $SshdConfig + ' once (.before-pc-remote)')
+        Dry ('rewrite ' + $SshdConfig + ': our block first -> ListenAddress 127.0.0.1' + $(if ($directPort -gt 0) { ', ListenAddress 0.0.0.0:' + $directPort } else { '' }) + ', no passwords')
+        Dry 'registry HKLM:\SOFTWARE\OpenSSH DefaultShell = PowerShell'
+        Dry 'disable the stock firewall rule OpenSSH-Server-In-TCP (port 22 is not needed)'
+        Svc 'Restart' 'sshd'
+        return
+    }
     if (-not (Test-Path -LiteralPath ($SshdConfig + '.before-pc-remote'))) {
         Copy-Item -LiteralPath $SshdConfig -Destination ($SshdConfig + '.before-pc-remote')
     }
-    [IO.File]::WriteAllText($SshdConfig, (Configured-Text ([IO.File]::ReadAllLines($SshdConfig))), $Utf8)
+    [IO.File]::WriteAllText($SshdConfig, (Configured-Text ([IO.File]::ReadAllLines($SshdConfig)) $directPort), $Utf8)
     $sshd = Find-Tool 'sshd.exe'
     if ($sshd) {
         $r = Run-Native $sshd ('-t -f "{0}"' -f $SshdConfig) $null
@@ -375,7 +597,7 @@ function Configure-Sshd {
     New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
     New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
         -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Out-Null
-    # nothing listens outside this computer, so Windows' inbound rule for port 22 is not needed
+    # nothing listens outside this computer (unless the fixed-IP mode is on, which has its own rule), so the stock port-22 rule is not needed
     Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule -ErrorAction SilentlyContinue
     Restart-Service sshd -Force
 }
@@ -390,29 +612,197 @@ function Tunnel-Cmd($ssh, $info) {
         ':loop',
         'if exist "%D%tunnel.log" for %%A in ("%D%tunnel.log") do if %%~zA GTR 1000000 move /y "%D%tunnel.log" "%D%tunnel.prev.log" >nul',
         ('echo [%date% %time%] connecting to {0}>>"%D%tunnel.log"' -f $info.host),
-        ('"{0}" -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=%D%known_hosts" -i "%D%tunnel_key" -R 127.0.0.1:{1}:127.0.0.1:22 {2}@{3} >>"%D%tunnel.log" 2>&1' -f $ssh, $info.port, $info.tunnel_user, $info.host),
+        ('"{0}" -N -T -p {4} -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=%D%known_hosts" -i "%D%tunnel_key" -R 127.0.0.1:{1}:127.0.0.1:22 {2}@{3} >>"%D%tunnel.log" 2>&1' -f $ssh, $info.port, $info.tunnel_user, $info.host, $SshPort),
         'ping -n 16 127.0.0.1 >nul',
         'goto loop'
     )
     return ($lines -join "`r`n") + "`r`n"
 }
 
+# ---------------------------------------------------------------- RustDesk (graphical remote) ------------------------------------
+function New-RdPassword {
+    # a random permanent password, 16 characters (no look-alikes); only this computer and the server ever see it
+    $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    $bytes = New-Object byte[] 16
+    $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    return (-join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] }))
+}
+
+function Rd-Toml($directRdPort) {
+    # RustDesk2.toml: OUR server only (ID server, relay, key), unattended access with the permanent password only, no LAN discovery;
+    # direct-IP access (fixed-IP mode) only when asked. Same keys the client itself writes (checked with the portable client).
+    $dir = $(if ($directRdPort -gt 0) { 'Y' } else { 'N' })
+    $lines = @(
+        ("rendezvous_server = '{0}:{1}'" -f $RdHost, $RdPort), 'nat_type = 1', 'serial = 0', '', '[options]',
+        ("custom-rendezvous-server = '{0}:{1}'" -f $RdHost, $RdPort),
+        ("relay-server = '{0}:{1}'" -f $RdHost, $RdRelay),
+        ("key = '{0}'" -f $RdKey), "api-server = ''",
+        "approve-mode = 'password'", "verification-method = 'use-permanent-password'", "enable-lan-discovery = 'N'",
+        ("direct-server = '{0}'" -f $dir))
+    if ($directRdPort -gt 0) { $lines += ("direct-access-port = '{0}'" -f $directRdPort) }
+    return (($lines -join "`n") + "`n")
+}
+
+function Rd-ConfigDirs($winUser) {
+    # where RustDesk reads RustDesk2.toml: the service accounts (before anyone logs in) and the person who uses this PC
+    $d = @('C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config',
+           (Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Roaming\RustDesk\config'))
+    $uhome = Join-Path (Split-Path $env:PUBLIC) $winUser
+    if ($winUser -and (Test-Path -LiteralPath $uhome)) { $d += (Join-Path $uhome 'AppData\Roaming\RustDesk\config') }
+    return $d
+}
+
+function Write-RdConfig($winUser, $directRdPort) {
+    $text = Rd-Toml $directRdPort
+    foreach ($dir in (Rd-ConfigDirs $winUser)) {
+        Mk-Dir $dir
+        $f = Join-Path $dir 'RustDesk2.toml'
+        if ((Test-Path -LiteralPath $f) -and -not (Test-Path -LiteralPath ($f + '.before-pc-remote')) -and -not $DryRun) {
+            Copy-Item -LiteralPath $f -Destination ($f + '.before-pc-remote') -Force
+        }
+        W-Text $f $text $Utf8
+    }
+}
+
+function Rd-ConfigString {
+    # the string «rustdesk.exe --config ...» understands: JSON {host,key,api,relay}, base64, reversed (belt and braces next to the file)
+    $j = ('{{"host":"{0}:{1}","key":"{2}","api":"","relay":"{0}:{3}"}}' -f $RdHost, $RdPort, $RdKey, $RdRelay)
+    $b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $a = $b.ToCharArray(); [Array]::Reverse($a)
+    return (-join $a)
+}
+
+function Ensure-RustDesk {
+    # installs the pinned client (fetched from OUR server over the SSH channel, SHA-256 checked) unless it is already there
+    if (Test-Path -LiteralPath $RdPath) { Say '    RustDesk: already installed (kept)'; return $false }
+    Say ('    RustDesk ' + $RdVer + ': fetching the installer from the server ...')
+    $exe = Join-Path $Root $RdExe
+    Fetch-FromServer 'rustdesk-exe' $exe
+    if (-not $DryRun) {
+        if (-not (Test-Path -LiteralPath $exe) -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $RdSha.ToUpper()) { throw 'the RustDesk installer from the server is missing or damaged' }
+    }
+    Say '    RustDesk: installing (silent) ...'
+    $r = Run-Native $exe '--silent-install' $null
+    if ($DryRun) { Dry ('wait until ' + $RdPath + ' and the service ' + $RdService + ' exist'); return $true }
+    for ($i = 0; $i -lt 60 -and -not (Test-Path -LiteralPath $RdPath); $i++) { Start-Sleep -Seconds 2 }
+    if (-not (Test-Path -LiteralPath $RdPath)) { throw ('RustDesk did not install (' + $r.Err + ')') }
+    for ($i = 0; $i -lt 15 -and -not (Get-Service $RdService -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
+    if (-not (Get-Service $RdService -ErrorAction SilentlyContinue)) { $null = Run-Native $RdPath '--install-service' $null; Start-Sleep -Seconds 5 }
+    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Get-RdId {
+    # the ID RustDesk gave this computer (rustdesk.exe --get-id; it needs the service/server to be up, so it retries)
+    if ($DryRun) { Dry ($RdPath + ' --get-id (retries up to 60 s)'); return '123456789' }
+    for ($i = 0; $i -lt 30; $i++) {
+        $r = Run-Native $RdPath '--get-id' $null
+        $id = ([string]$r.Out).Trim()
+        if ($id -match '^[0-9]{6,12}$') { return $id }
+        Start-Sleep -Seconds 2
+    }
+    return $null
+}
+
+function Setup-RustDesk($winUser, $hostKeyLine, $compName) {
+    # [7/8]: install, point at our server + key, unattended permanent password, service mode, tell the server the ID + password
+    Say '[7/8] RustDesk: the graphical remote, connected only to our own server'
+    if (-not $RdKey) { Say '    (the server had no RustDesk key when this file was made: skipping the graphical part)'; return $false }
+    $set = Get-Settings
+    $installedNow = Ensure-RustDesk
+    Svc 'Stop' $RdService
+    Write-RdConfig $winUser $set.direct_rd
+    Svc 'Auto' $RdService
+    Svc 'Start' $RdService
+    if (-not $DryRun) { Start-Sleep -Seconds 4 }
+    $null = Run-Native $RdPath ('--config "{0}"' -f (Rd-ConfigString)) $null      # same settings again, through RustDesk's own command (harmless if redundant)
+    $ri = Rd-Info
+    $pw = $(if ($ri -and $ri.password) { [string]$ri.password } else { New-RdPassword })
+    # `--password` talks to the running service over IPC and says «Done!» only then; right after the install it may need a few tries
+    $pwDone = $false
+    for ($i = 0; $i -lt 10 -and -not $pwDone; $i++) {
+        $r = Run-Native $RdPath ('--password "{0}"' -f $pw) $null
+        $pwDone = ($DryRun -or ([string]$r.Out) -match 'Done')
+        if (-not $pwDone) { Start-Sleep -Seconds 3 }
+    }
+    if (-not $pwDone) { throw 'RustDesk did not accept the permanent password (is its service running?)' }
+    $id = Get-RdId
+    if (-not $id) { throw 'RustDesk gave no ID (is its service running?)' }
+    $installedByUs = $(if ($ri -and $null -ne $ri.installed_by_us) { [bool]$ri.installed_by_us } else { [bool]$installedNow })
+    W-Text (Join-Path $Root 'rd.json') (@{ id = $id; password = $pw; version = $RdVer; installed_by_us = $installedByUs } | ConvertTo-Json -Compress) $Utf8
+    Say ('    this computer''s RustDesk ID: ' + $id)
+    $online = $false
+    for ($i = 0; $i -lt 18 -and -not $online; $i++) {
+        $r = Ask-Server 'gui' @{ name = $compName; host_key = $hostKeyLine; rd_id = $id; rd_password = $pw; rd_version = $RdVer }
+        if (-not $r.ok) { throw ('the server refused the RustDesk registration: ' + $r.message) }
+        $online = [bool]$r.online
+        if (-not $online -and -not $DryRun) { Start-Sleep -Seconds 5 }
+        if ($DryRun) { break }
+    }
+    if ($online) { Say '    OK - our server sees this computer''s RustDesk (online)' }
+    else { Say '    [!] registered with the server, but the server does not see it online yet (give it a minute; check the internet / firewall for ports 21115-21117)' }
+    return $online
+}
+
+# ---------------------------------------------------------------- the fixed-IP mode ----------------------------------------------
+function Apply-Direct($dSsh, $dRd, $dFrom) {
+    # turns the fixed-IP mode on/off: sshd also listens on $dSsh (keys only) + a firewall rule for just that port (and only from
+    # $dFrom if given); RustDesk direct-IP access on $dRd. 0 = off. Tells the server so `pc NAME` can go direct.
+    try {
+        Save-Settings @{ direct_ssh = [int]$dSsh; direct_rd = [int]$dRd; allow_from = [string]$dFrom }
+        Configure-Sshd ([int]$dSsh)
+        if ($dSsh -gt 0) { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $dSsh $dFrom } else { Fw-Remove $FwSsh }
+        if ($dRd -gt 0) { Fw-Rule $FwRd 'PC Remote - RustDesk direct IP' $dRd $dFrom } else { Fw-Remove $FwRd }
+        if ((Test-Path -LiteralPath $RdPath) -or $DryRun) {
+            $ni = Node-Info
+            Svc 'Stop' $RdService
+            Write-RdConfig $(if ($ni) { [string]$ni.user } else { $env:USERNAME }) ([int]$dRd)
+            Svc 'Start' $RdService
+        }
+        $ni = Node-Info
+        if ($ni -or $DryRun) {
+            $hk = (Get-Content -LiteralPath (Join-Path $SshData 'ssh_host_ed25519_key.pub') -Raw -ErrorAction SilentlyContinue)
+            $hkl = $(if ($hk) { ($hk.Trim() -split ' ')[0..1] -join ' ' } else { 'ssh-ed25519 AAAA' })
+            try {
+                $r = Ask-Server 'direct' @{ name = $(if ($ni) { $ni.name } else { 'dryrun-pc' }); host_key = $hkl; ssh_port = [int]$dSsh; rd_port = [int]$dRd }
+                if (-not $r.ok) { throw ('the server refused: ' + $r.message) }
+                Say ('The server will reach this computer directly at ' + $r.host + $(if ($dSsh -gt 0) { ':' + $dSsh } else { ' (fixed-IP mode is off)' }))
+            } catch {
+                # the local part is done; only the notification failed (typically: the invitation inside this file has expired)
+                Say ('[!] could not tell the server: ' + $_.Exception.Message)
+                Say ('    this computer is set up; on the server run:  pc add-direct ' + $(if ($ni) { $ni.name } else { 'NAME' }) + ' auto ' + $dSsh)
+            }
+        }
+        return $true
+    } catch { Say ('[!] fixed-IP mode: ' + $_.Exception.Message); return $false }
+}
+
+# ---------------------------------------------------------------- main flows -------------------------------------------------
 function Setup {
-    Say ('This computer: ' + $env:COMPUTERNAME + ' (user ' + $env:USERNAME + ') -> server ' + $HostName)
-    New-Item -ItemType Directory -Force -Path $Root | Out-Null
+    $ni0 = Node-Info
+    $winUser = $(if ($Opt['user']) { $Opt['user'] } elseif ($env:USERNAME -like '*$' -and $ni0) { [string]$ni0.user } else { $env:USERNAME })
+    Say ('This computer: ' + $env:COMPUTERNAME + ' (user ' + $winUser + ') -> server ' + $HostName)
+    Mk-Dir $Root
     Lock-Down $Root
     $ek = Join-Path $Root 'enroll_key'
-    [IO.File]::WriteAllBytes($ek, [Convert]::FromBase64String($EnrollKeyB64))
+    W-Bytes $ek ([Convert]::FromBase64String($EnrollKeyB64))
     Lock-Down $ek
-    [IO.File]::WriteAllText((Join-Path $Root 'known_hosts'), ($KnownHosts + "`n"), $Utf8)
+    W-Text (Join-Path $Root 'known_hosts') ($KnownHosts + "`n") $Utf8
     Lock-Down (Join-Path $Root 'known_hosts')
 
+    $set = Get-Settings
+    if ($Opt['ssh']) { $set.direct_ssh = [int]$Opt['ssh'] }
+    if ($Opt['rd']) { $set.direct_rd = [int]$Opt['rd'] }
+    if ($Opt['from']) { $set.allow_from = $Opt['from'] }
     Ensure-Sshd
-    Configure-Sshd
+    Configure-Sshd ([int]$set.direct_ssh)
 
-    Say '[3/6] tunnel key'
+    Say '[3/8] tunnel key'
     $tk = Join-Path $Root 'tunnel_key'
-    if (-not ((Test-Path -LiteralPath $tk) -and (Test-Path -LiteralPath ($tk + '.pub')))) {
+    if ($DryRun) { Dry ('ssh-keygen -t ed25519 ' + $tk + ' (kept if it already exists)') }
+    elseif (-not ((Test-Path -LiteralPath $tk) -and (Test-Path -LiteralPath ($tk + '.pub')))) {
         Remove-Item -LiteralPath $tk, ($tk + '.pub') -Force -ErrorAction SilentlyContinue
         $kg = Find-Tool 'ssh-keygen.exe'
         if (-not $kg) { throw 'ssh-keygen.exe not found' }
@@ -420,101 +810,153 @@ function Setup {
         if ($r.Code -ne 0) { throw ('ssh-keygen failed: ' + $r.Err) }
     }
     Lock-Down $tk
-    $hostKey = (Get-Content -LiteralPath (Join-Path $SshData 'ssh_host_ed25519_key.pub') -Raw).Trim()
+    if ($DryRun) { $hostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN'; $tunnelPub = 'ssh-ed25519 AAAA-dry-run' }
+    else {
+        $hostKey = (Get-Content -LiteralPath (Join-Path $SshData 'ssh_host_ed25519_key.pub') -Raw).Trim()
+        $tunnelPub = (Get-Content -LiteralPath ($tk + '.pub') -Raw).Trim()
+    }
+    $hostKeyLine = ($hostKey -split ' ')[0..1] -join ' '
 
-    Say '[4/6] registering with the server'
-    $info = Ask-Server 'enroll' @{ computer = $env:COMPUTERNAME; user = $env:USERNAME; windows = [Environment]::OSVersion.VersionString;
-                                   tunnel_pubkey = (Get-Content -LiteralPath ($tk + '.pub') -Raw).Trim(); host_key = $hostKey }
+    Say '[4/8] registering with the server'
+    $info = Ask-Server 'enroll' @{ computer = $env:COMPUTERNAME; user = $winUser; windows = [Environment]::OSVersion.VersionString;
+                                   tunnel_pubkey = $tunnelPub; host_key = $hostKey }
     if (-not $info.ok) { throw ('the server refused: ' + $info.message) }
-    [IO.File]::WriteAllText((Join-Path $Root 'node.json'),
-        (@{ name = $info.name; port = $info.port; user = $env:USERNAME; at = (Get-Date).ToString('s') } | ConvertTo-Json -Compress), $Utf8)
+    W-Text (Join-Path $Root 'node.json') (@{ name = $info.name; port = $info.port; user = $winUser; at = (Get-Date).ToString('s') } | ConvertTo-Json -Compress) $Utf8
 
-    Say '[5/6] the administrator key'
+    Say '[5/8] the administrator keys (the server''s, and the owner''s controller)'
     $old = @()
-    if (Test-Path -LiteralPath $AdminKeys) { $old = [IO.File]::ReadAllLines($AdminKeys) | Where-Object { $_.Trim() -and ($_ -notmatch $KeyMark) } }
+    if (Test-Path -LiteralPath $AdminKeys) { $old = [IO.File]::ReadAllLines($AdminKeys) | Where-Object { $_.Trim() -and ($_ -notmatch $KeyMark) -and ($_ -notmatch $CtlMark) } }
     $parts = $info.admin_pubkey.Split(' ')
-    [IO.File]::WriteAllText($AdminKeys, ((@($old) + @(('{0} {1} {2}' -f $parts[0], $parts[1], $KeyMark))) -join "`n") + "`n", $Utf8)
+    $new = @(('{0} {1} {2}' -f $parts[0], $parts[1], $KeyMark))
+    foreach ($c in @($info.ctl_pubkeys)) { if ($c) { $new += $c } }
+    W-Text $AdminKeys (((@($old) + $new) -join "`n") + "`n") $Utf8
     Lock-Down $AdminKeys
 
-    Say '[6/6] the tunnel (a SYSTEM task from Windows start-up, restarted if it stops)'
+    Say '[6/8] the tunnel (a SYSTEM task from Windows start-up, restarted if it stops)'
     $ssh = Find-Tool 'ssh.exe'
-    [IO.File]::WriteAllText((Join-Path $Root 'tunnel.cmd'), (Tunnel-Cmd $ssh $info), [Text.Encoding]::ASCII)
+    W-Text (Join-Path $Root 'tunnel.cmd') (Tunnel-Cmd $ssh $info) ([Text.Encoding]::ASCII)
     Lock-Down (Join-Path $Root 'tunnel.cmd')
-    Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
-    $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument ('/d /c "{0}"' -f (Join-Path $Root 'tunnel.cmd'))
-    $t1 = New-ScheduledTaskTrigger -AtStartup
-    $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-                -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger $t1, $t2 -Principal $principal `
-        -Settings $settings -Description 'PC Remote: keeps the encrypted tunnel to the server open (PC-Remote-Setup.bat)' -Force | Out-Null
-    Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+    if ($DryRun) {
+        Dry ('stop the old task, then register the SYSTEM task ' + $TaskPath + $TaskName + ' (at start-up + every 5 minutes) running ' + (Join-Path $Root 'tunnel.cmd') + ' and start it')
+    } else {
+        Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
+        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument ('/d /c "{0}"' -f (Join-Path $Root 'tunnel.cmd'))
+        $t1 = New-ScheduledTaskTrigger -AtStartup
+        $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger $t1, $t2 -Principal $principal `
+            -Settings $settings -Description 'PC Remote: keeps the encrypted tunnel to the server open (PC-Remote-Setup.bat)' -Force | Out-Null
+        Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+    }
 
     Say ''
     Say 'Checking that the server can log in through the tunnel ...'
-    for ($i = 0; $i -lt 12; $i++) {
-        Start-Sleep -Seconds 5
-        try { $st = Ask-Server 'check' @{ name = $info.name } } catch { $st = @{ ok = $false; message = $_.Exception.Message } }
-        if ($st.ok) {
-            Remove-Item -LiteralPath $ek -Force -ErrorAction SilentlyContinue
-            Say ''
-            Say ('OK - the server reaches this computer as "' + $info.name + '".')
-            [void](Write-GuideFile 'ok' $info.name $null)
-            $dir = Build-Folder
-            Say ('The control panel and guide are in the "PC Remote" folder on the desktop:  ' + $dir)
-            Say 'Undo at any time:  PC-Remote-Setup.bat remove'
-            Show-Panel | Out-Null
-            return 0
+    $tunnelOk = $false
+    if ($DryRun) { Dry 'wait up to 60 s for the server''s «check» to succeed'; $tunnelOk = $true }
+    else {
+        for ($i = 0; $i -lt 12 -and -not $tunnelOk; $i++) {
+            Start-Sleep -Seconds 5
+            try { $st = Ask-Server 'check' @{ name = $info.name } } catch { $st = @{ ok = $false; message = $_.Exception.Message } }
+            if ($st.ok) { $tunnelOk = $true }
+            elseif ($i -eq 3 -or $i -eq 8) { Say ('  still waiting: ' + $st.message) }
         }
-        if ($i -eq 3 -or $i -eq 8) { Say ('  still waiting: ' + $st.message) }
     }
-    Say ('[!] The tunnel did not come up. Its log: ' + (Join-Path $Root 'tunnel.log'))
-    if (Test-Path -LiteralPath (Join-Path $Root 'tunnel.log')) { Get-Content -LiteralPath (Join-Path $Root 'tunnel.log') -Tail 8 | ForEach-Object { Say ('    ' + $_) } }
-    # the setup itself worked; only the tunnel check timed out. Still give the owner the folder + the control panel (with a «connect now» button).
-    [void](Write-GuideFile 'error' $info.name ('The tunnel did not come up yet. Check this computer''s internet, then use «connect now» / run this file again. Log: ' + (Join-Path $Root 'tunnel.log')))
+    $result = 'ok'
+    if ($tunnelOk) {
+        Say ('OK - the server reaches this computer as "' + $info.name + '".')
+    } else {
+        Say ('[!] The tunnel did not come up. Its log: ' + (Join-Path $Root 'tunnel.log'))
+        if (Test-Path -LiteralPath (Join-Path $Root 'tunnel.log')) { Get-Content -LiteralPath (Join-Path $Root 'tunnel.log') -Tail 8 | ForEach-Object { Say ('    ' + $_) } }
+        $result = 'partial (the tunnel did not come up)'
+    }
+
+    # the graphical part is independent: a failure here never breaks the command-line access above
+    $rdOk = $false
+    try { $rdOk = Setup-RustDesk $winUser $hostKeyLine $info.name } catch { Say ('[!] RustDesk: ' + $_.Exception.Message); $result = 'partial (RustDesk: ' + $_.Exception.Message + ')' }
+    if ($tunnelOk -and -not $rdOk -and $result -eq 'ok') { $result = 'partial (RustDesk is not online yet)' }
+
+    Say '[8/8] fixed-IP mode'
+    if ($set.direct_ssh -gt 0 -or $set.direct_rd -gt 0) { if (-not (Apply-Direct $set.direct_ssh $set.direct_rd $set.allow_from)) { $result = 'partial (fixed-IP mode failed)' } }
+    else { Say '    off (the default): the computer is reached only through the tunnel and RustDesk''s relay'; Save-Settings $set }
+
+    if ($tunnelOk -and (Test-Path -LiteralPath $ek)) { Rm-It $ek }
+    [void](Write-GuideFile $(if ($tunnelOk) { 'ok' } else { 'error' }) $info.name $(if ($tunnelOk) { $null } else { 'The tunnel did not come up yet. Check this computer''s internet, then use «connect now» / run this file again. Log: ' + (Join-Path $Root 'tunnel.log') }))
     $dir = Build-Folder
     Say ('The control panel and guide are in the "PC Remote" folder on the desktop:  ' + $dir)
-    Show-Panel | Out-Null
-    return 2
+    Say 'Undo at any time:  PC-Remote-Setup.bat remove'
+    Say ('PCR-RESULT: ' + $result)
+    if (-not $Silent -and -not $DryRun) { Show-Panel | Out-Null }
+    if ($tunnelOk) { return 0 } else { return 2 }
 }
 
 function Remove-All {
     Say 'Removing PC Remote ...'
+    if ($DryRun) {
+        Dry ('stop + unregister the task ' + $TaskPath + $TaskName); Dry 'end the tunnel ssh process'; Dry ('delete the PC Remote lines from ' + $AdminKeys)
+        Fw-Remove $FwSsh; Fw-Remove $FwRd
+        Dry 'RustDesk: put the old RustDesk2.toml back (if there was one); uninstall RustDesk only if this tool installed it'
+        Svc 'Stop' 'sshd'; Svc 'Manual' 'sshd'; Rm-It $Root
+        Say 'PCR-RESULT: ok'
+        return 0
+    }
     Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'PCRemote' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $AdminKeys) {
-        $rest = [IO.File]::ReadAllLines($AdminKeys) | Where-Object { $_.Trim() -and ($_ -notmatch $KeyMark) }
+        $rest = [IO.File]::ReadAllLines($AdminKeys) | Where-Object { $_.Trim() -and ($_ -notmatch $KeyMark) -and ($_ -notmatch $CtlMark) }
         [IO.File]::WriteAllText($AdminKeys, ((@($rest) -join "`n") + "`n"), $Utf8)
     }
+    Fw-Remove $FwSsh; Fw-Remove $FwRd
+    $ri = Rd-Info
+    $ni = Node-Info
+    foreach ($dir in (Rd-ConfigDirs $(if ($ni) { [string]$ni.user } else { '' }))) {
+        $f = Join-Path $dir 'RustDesk2.toml'
+        if (Test-Path -LiteralPath ($f + '.before-pc-remote')) { Move-Item -LiteralPath ($f + '.before-pc-remote') -Destination $f -Force }
+        elseif (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
+    if ($ri -and $ri.installed_by_us) {
+        Stop-Service $RdService -Force -ErrorAction SilentlyContinue
+        $u = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustDesk' -ErrorAction SilentlyContinue).UninstallString
+        if ($u) { try { Start-Process cmd.exe -ArgumentList ('/c ' + $u) -Wait } catch {} }
+        elseif (Test-Path -LiteralPath $RdPath) { try { Start-Process $RdPath -ArgumentList '--uninstall' -Wait } catch {} }
+    } else { Stop-Service $RdService -Force -ErrorAction SilentlyContinue; Start-Service $RdService -ErrorAction SilentlyContinue }
     Stop-Service sshd -Force -ErrorAction SilentlyContinue
     Set-Service sshd -StartupType Manual -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
-    Say 'Done: the tunnel, the task and the administrator key are gone; the OpenSSH server is stopped (start-up: manual).'
+    Say 'Done: the tunnel, the task, the administrator keys and the firewall rules are gone; RustDesk is back to how it was (uninstalled if this tool installed it); the OpenSSH server is stopped (start-up: manual).'
+    Say 'PCR-RESULT: ok'
     return 0
 }
 
-if (-not (Is-Admin)) {
+if (-not $DryRun -and -not (Is-Admin)) {
     Say 'Asking Windows for Administrator rights ...'
     $a = "$env:PCR_ARGS".Trim()
     if ($a) { Start-Process -FilePath $env:PCR_SELF -ArgumentList $a -Verb RunAs } else { Start-Process -FilePath $env:PCR_SELF -Verb RunAs }
     exit 3
 }
 $ErrorActionPreference = 'Stop'
-$arg = "$env:PCR_ARGS".Trim()
+if ($DryRun) { Say '*** DRY RUN: nothing below is changed, every action is only printed ***' }
 try {
     # only the last value: anything a cmdlet wrote to the pipeline inside a function must not become the exit code
-    if ($arg -eq 'remove') { $code = Remove-All | Select-Object -Last 1 }
-    elseif ($arg -eq 'setup') { $code = Setup | Select-Object -Last 1 }
-    elseif ($arg -eq 'panel') { $code = Show-Panel | Select-Object -Last 1 }
-    elseif ($arg -eq 'guide') { Open-Guide 'local' $null $null; $code = 0 }
+    if ($Cmd -eq 'remove') { $code = Remove-All | Select-Object -Last 1 }
+    elseif ($Cmd -eq 'setup') { $code = Setup | Select-Object -Last 1 }
+    elseif ($Cmd -eq 'panel') { $code = Show-Panel | Select-Object -Last 1 }
+    elseif ($Cmd -eq 'guide') { Open-Guide 'local' $null $null; $code = 0 }
+    elseif ($Cmd -eq 'direct') {
+        $s0 = Get-Settings
+        if ($DirectOff) { $ps = 0; $pr = 0; $pf = '' }
+        else { $ps = $(if ($Opt['ssh']) { [int]$Opt['ssh'] } else { $s0.direct_ssh }); $pr = $(if ($Opt['rd']) { [int]$Opt['rd'] } else { $s0.direct_rd }); $pf = $(if ($Opt['from']) { $Opt['from'] } else { $s0.allow_from }) }
+        $code = $(if (Apply-Direct $ps $pr $pf) { 0 } else { 1 })
+    }
     elseif (Test-Path -LiteralPath (Join-Path $Root 'node.json')) { $code = Show-Panel | Select-Object -Last 1 }  # already set up: open the control panel
     else { $code = Setup | Select-Object -Last 1 }
 } catch {
     Say ''
     Say ('[!] ' + $_.Exception.Message)
+    Say ('PCR-RESULT: fail ' + $_.Exception.Message)
     try { Open-Guide 'error' $null $_.Exception.Message } catch {}
     $code = 1
 }

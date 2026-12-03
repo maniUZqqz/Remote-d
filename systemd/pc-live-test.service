@@ -1,0 +1,9 @@
+# PC Remote - آزمونِ زندهٔ دو-ماشینه (یک بار؛ وقتی تونلِ کامپیوترِ هدف بالا آمد). قالب؛ install.sh پرش می‌کند.
+[Unit]
+Description=PC Remote - two-machine live test (runs once when the target computer comes online)
+
+[Service]
+Type=oneshot
+ExecStart=@@BASE@@/bin/live-test-watch.sh
+TimeoutStartSec=3600
+Nice=10

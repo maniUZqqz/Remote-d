@@ -11,3 +11,11 @@ PC-Remote-Setup-*.bat
 *.pem
 __pycache__/
 *.pyc
+pcr.local.env
+ctl/
+rustdesk-server/
+windows/*.exe
+PC-Remote-Controller-*.bat
+id_ed25519
+*.sqlite3
+*.sqlite3-*

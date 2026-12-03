@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""pcrlib - تنظیمات و ابزارهای مشترکِ `pc`، `pc-enroll` و `pc-ctl` (PC Remote، نسخهٔ ۲).
+
+اینجا فقط «مشترک‌ها» هست: مسیرها و نام‌ها، خواندن/نوشتنِ امنِ JSON، فهرستِ کامپیوترها (nodes/)، دعوت‌ها (invites.json)،
+کنترلرها (ctl/) و کلیدهای آن‌ها در authorized_keys ِ کاربرِ pcctl، اطلاعاتِ سرورِ RustDesk، و ساختنِ گزینه‌های ssh.
+
+همهٔ مقدارها پیش‌فرضِ «سرورِ واقعی» را دارند و با متغیرهای PCR_* عوض می‌شوند. این فقط برای «جعبهٔ آزمایش» است
+(tests/sandbox.sh): همان کد، با کاربران و پوشه‌ها و sshd ِ آزمایشی، بدونِ دست زدن به سرورِ زنده.
+  PCR_BASE (پوشهٔ مخزن؛ پیش‌فرض والدِ bin)  PCR_PUBLIC_HOST  PCR_SSH_PORT  PCR_USER_TUNNEL/ENROLL/CTL
+  PCR_ADMIN  PCR_KNOWN  PCR_HOST_KEY  PCR_RD_DIR  PCR_RD_HOST  PCR_RD_PORT  PCR_RD_RELAY_PORT  PCR_SUDO
+هیچ رازی در این فایل نیست؛ رازها (کلیدها، رمزِ RustDesk) فقط در nodes/ و ctl/ می‌مانند (۷۰۰، فقط root).
+"""
+import base64
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+
+
+def _load_local_env():
+    """اگر کنارِ مخزن فایلِ pcr.local.env (خطوطِ PCR_X=Y) هست، مقدارها را «پیش‌فرض» می‌گذارد. برای جعبهٔ آزمایش لازم است چون
+    pc-enroll و pc-ctl از راهِ sudo اجرا می‌شوند و sudo محیط را پاک می‌کند. روی سرورِ واقعی این فایل وجود ندارد."""
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "pcr.local.env"), encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if ln.startswith("PCR_") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip())
+    except OSError:
+        pass
+
+
+_load_local_env()
+BASE = os.environ.get("PCR_BASE") or os.path.dirname(HERE)
+NODES = os.path.join(BASE, "nodes")
+CTL_DIR = os.path.join(BASE, "ctl")
+INVITES = os.path.join(BASE, "invites.json")
+INVITE_DIR = os.path.join(BASE, "invites")
+OUT = os.path.join(BASE, "out")
+WINDOWS_DIR = os.path.join(BASE, "windows")
+TEMPLATE = os.path.join(WINDOWS_DIR, "PC-Remote-Setup.template.bat")
+CTL_TEMPLATE = os.path.join(WINDOWS_DIR, "PC-Remote-Controller.template.bat")
+
+PUBLIC_HOST = os.environ.get("PCR_PUBLIC_HOST", "87.107.160.17")
+SSH_PORT = int(os.environ.get("PCR_SSH_PORT", "22"))
+TUNNEL_USER = os.environ.get("PCR_USER_TUNNEL", "pcremote")
+ENROLL_USER = os.environ.get("PCR_USER_ENROLL", "pcenroll")
+CTL_USER = os.environ.get("PCR_USER_CTL", "pcctl")
+ENROLL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % ENROLL_USER
+TUNNEL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % TUNNEL_USER
+CTL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % CTL_USER
+KNOWN = os.environ.get("PCR_KNOWN", "/root/.ssh/pc_known_hosts")
+ADMIN = os.environ.get("PCR_ADMIN", "/root/.ssh/pc_admin")
+HOST_KEY = os.environ.get("PCR_HOST_KEY", "/etc/ssh/ssh_host_ed25519_key.pub")
+SUDO = os.environ.get("PCR_SUDO", "sudo -n")
+PORT_BASE = int(os.environ.get("PCR_PORT_BASE", "22300"))     # اولین پورتِ تونل منهای ۱ (کامپیوتر اول = 22301)
+
+RD_DIR = os.environ.get("PCR_RD_DIR", "/var/lib/pc-rustdesk")          # پوشهٔ داده‌ٔ hbbs/hbbr (کلید + دیتابیس)
+RD_HOST = os.environ.get("PCR_RD_HOST", PUBLIC_HOST)                    # نشانی که به کلاینت‌ها داده می‌شود
+RD_PORT = int(os.environ.get("PCR_RD_PORT", "21116"))
+RD_RELAY_PORT = int(os.environ.get("PCR_RD_RELAY_PORT", "21117"))
+RD_DIRECT_DEFAULT = 21118                                               # پورتِ پیش‌فرضِ «دسترسیِ مستقیمِ IP» در RustDesk
+
+
+def load_pins():
+    """bin/pins.env (KEY=VALUE) ← dict. نسخه‌ها و SHA-256 ِ هر چیزی که از بیرون می‌آید."""
+    pins = {}
+    try:
+        with open(os.path.join(HERE, "pins.env"), encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    pins[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return pins
+
+
+PINS = load_pins()
+ZIP_NAME = PINS.get("OPENSSH_ZIP_NAME", "OpenSSH-Win64-v9.8.3.0p2.zip")
+ZIP_SHA256 = PINS.get("OPENSSH_ZIP_SHA256", "")
+ZIP_PATH = os.path.join(WINDOWS_DIR, ZIP_NAME)
+RD_CLIENT_EXE = PINS.get("RD_CLIENT_EXE", "")
+RD_CLIENT_SHA256 = PINS.get("RD_CLIENT_SHA256", "")
+RD_CLIENT_VERSION = PINS.get("RD_CLIENT_VERSION", "")
+RD_CLIENT_PATH = os.path.join(WINDOWS_DIR, RD_CLIENT_EXE) if RD_CLIENT_EXE else ""
+
+KEY_RE = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/]{60,100}={0,2})(?: [^\r\n]{0,120})?$")
+USER_RE = re.compile(r"^[^\s\"'@/\\:;|&<>`$*?%]{1,40}$")
+RD_ID_RE = re.compile(r"^(?:[0-9]{6,12}|[A-Za-z][A-Za-z0-9_-]{5,15})$")
+RD_PW_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+# ---------------------------------------------------------------- فایل و JSON ----------------------------------------------
+def read_json(path, default):
+    """JSON را می‌خواند؛ اگر نبود یا خراب بود default."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_atomic(path, text, mode=0o600, owner=None):
+    """متن را «اتمی» می‌نویسد (فایلِ موقت + rename) با مجوز و مالکِ دلخواه. پوشه را اگر نبود می‌سازد."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    if owner:
+        pw = pwd.getpwnam(owner)
+        os.chown(tmp, pw.pw_uid, pw.pw_gid)
+    os.replace(tmp, path)
+
+
+def read_lines(path):
+    """خطوطِ غیرخالیِ یک فایل (یا فهرستِ خالی)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [ln for ln in fh.read().splitlines() if ln.strip()]
+    except OSError:
+        return []
+
+
+def write_lines(path, lines, owner=None, mode=0o600):
+    """فهرستِ خط‌ها را می‌نویسد (با newline پایانی؛ فهرستِ خالی = فایلِ خالی)."""
+    write_atomic(path, "\n".join(lines) + ("\n" if lines else ""), mode=mode, owner=owner)
+
+
+def slug(computer):
+    """نامِ کامپیوتر ← شناسهٔ ایمن (حروفِ کوچکِ لاتین/عدد/خط‌تیره)."""
+    s = re.sub(r"[^a-z0-9-]+", "-", (computer or "").lower()).strip("-")[:40]
+    return s or "pc"
+
+
+# ---------------------------------------------------------------- کامپیوترها (nodes/) --------------------------------------
+def nodes():
+    """همهٔ کامپیوترهای ثبت‌شده (فهرستِ dict، به ترتیبِ نام)."""
+    if not os.path.isdir(NODES):
+        return []
+    return [read_json(os.path.join(NODES, f), {}) for f in sorted(os.listdir(NODES)) if f.endswith(".json")]
+
+
+def node_load(name):
+    """یک کامپیوتر را با نامش برمی‌گرداند یا None."""
+    return read_json(os.path.join(NODES, slug(name) + ".json"), None) or None
+
+
+def node_save(n):
+    """ذخیرهٔ یک کامپیوتر در nodes/ (۶۰۰، فقط root)."""
+    write_atomic(os.path.join(NODES, n["name"] + ".json"), json.dumps(n, indent=1, ensure_ascii=False))
+
+
+def banner(host, port, timeout=3):
+    """اگر روی host:port یک sshd گوش می‌دهد، بنرش (SSH-2.0-...) وگرنه ''."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as s:
+            s.settimeout(timeout)
+            data = s.recv(80)
+    except OSError:
+        return ""
+    return data.decode("ascii", "replace").strip() if data.startswith(b"SSH-") else ""
+
+
+def up(port):
+    """آیا تونلِ این پورت (روی 127.0.0.1 ِ سرور) بالاست و پشتش یک sshd جواب می‌دهد؟"""
+    return bool(banner("127.0.0.1", port, 3))
+
+
+def direct_up(n, timeout=3):
+    """آیا مسیرِ مستقیمِ (IP ثابتِ) کامپیوتر الان جواب می‌دهد؟ (n['direct'] = {host, port})"""
+    d = n.get("direct") or {}
+    return bool(d.get("host") and d.get("port") and banner(d["host"], d["port"], timeout))
+
+
+def ssh_opts(port, known=None):
+    """گزینه‌های مشترکِ ssh از سرور به کامپیوتر: کلیدِ مدیر، فقط کلید، کلیدِ میزبانِ سنجاق‌شده (هرگز accept-new)."""
+    return ["-p", str(port), "-i", ADMIN, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=" + (known or KNOWN), "-o", "ServerAliveInterval=30"]
+
+
+def routes(n):
+    """مسیرهای ممکن به یک کامپیوتر، به ترتیبِ اولویت: [(برچسب, host, port)] — اول «مستقیم» (اگر IP ثابت ثبت شده و جواب می‌دهد)
+    بعد «تونل». فهرستِ خالی = هیچ‌کدام در دسترس نیست."""
+    out = []
+    if direct_up(n):
+        out.append(("direct", n["direct"]["host"], int(n["direct"]["port"])))
+    if up(n["port"]):
+        out.append(("tunnel", "127.0.0.1", int(n["port"])))
+    return out
+
+
+def known_host_pattern(host, port):
+    """الگوی known_hosts برای host:port (پورتِ غیرِ ۲۲ داخلِ [] می‌آید)."""
+    return "%s" % host if int(port) == 22 else "[%s]:%d" % (host, int(port))
+
+
+def pin_host(host, port, host_key_line):
+    """کلیدِ میزبانِ کامپیوتر را برای host:port در pc_known_hosts سنجاق می‌کند (جایگزینِ خطِ قبلیِ همان نشانی)."""
+    pat = known_host_pattern(host, port)
+    known = [ln for ln in read_lines(KNOWN) if not ln.startswith(pat + " ")]
+    known.append("%s %s" % (pat, host_key_line))
+    write_lines(KNOWN, known)
+
+
+def unpin_host(host, port):
+    """خطِ سنجاق‌شدهٔ host:port را از pc_known_hosts برمی‌دارد."""
+    pat = known_host_pattern(host, port)
+    write_lines(KNOWN, [ln for ln in read_lines(KNOWN) if not ln.startswith(pat + " ")])
+
+
+def ps_encoded(script):
+    """یک اسکریپتِ PowerShell ← «powershell -EncodedCommand ...» (UTF-16LE + base64) تا نقل‌قول‌ها در راه خراب نشوند."""
+    script = "$ProgressPreference='SilentlyContinue'" + chr(10) + script          # بدونِ خروجیِ CLIXML ِ progress روی ssh
+    b = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + b
+
+
+def ssh_run(n, command, timeout=120, via=None):
+    """یک فرمان را روی کامپیوتر اجرا می‌کند (مسیرِ اول از routes، یا via=(label,host,port)). برمی‌گرداند (کدِ خروج, خروجی)."""
+    r = [via] if via else routes(n)
+    if not r:
+        return 255, "no route to %s (tunnel down, no reachable direct address)" % n["name"]
+    _, host, port = r[0]
+    p = subprocess.run(["ssh"] + ssh_opts(port) + ["-l", n["user"], host, command], capture_output=True, timeout=timeout)
+    return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- دعوت‌ها ---------------------------------------------------
+def invites_alive():
+    """دعوت‌های هنوز معتبر {id: {expires, created, kind}}."""
+    now = time.time()
+    return {k: v for k, v in read_json(INVITES, {}).items() if float(v.get("expires", 0)) > now}
+
+
+def prune_invites():
+    """دعوت‌های منقضی/باطل را از invites.json، از authorized_keys ِ pcenroll، از invites/ و از out/ پاک می‌کند؛ زنده‌ها را برمی‌گرداند."""
+    inv = read_json(INVITES, {})
+    alive = invites_alive()
+    lines = read_lines(ENROLL_KEYS)
+    keep = [ln for ln in lines if any(ln.rstrip().endswith(" pc-invite:%s" % k) for k in alive)]
+    if keep != lines:
+        write_lines(ENROLL_KEYS, keep, owner=ENROLL_USER)
+    if alive != inv:
+        write_atomic(INVITES, json.dumps(alive, indent=1))
+    for f in os.listdir(INVITE_DIR) if os.path.isdir(INVITE_DIR) else []:
+        if f.split(".")[0] not in alive:
+            os.remove(os.path.join(INVITE_DIR, f))
+    for f in os.listdir(OUT) if os.path.isdir(OUT) else []:
+        for prefix in ("PC-Remote-Setup-", "PC-Remote-Controller-"):
+            if f.startswith(prefix) and f[len(prefix):].split(".")[0] not in alive:
+                os.remove(os.path.join(OUT, f))
+    return alive
+
+
+# ---------------------------------------------------------------- کنترلرها (ctl/) ------------------------------------------
+def controllers():
+    """کنترلرهای ثبت‌شده (کامپیوترِ شخصیِ مالک با برنامهٔ PC-Remote-Controller): فهرستِ dict."""
+    if not os.path.isdir(CTL_DIR):
+        return []
+    return [read_json(os.path.join(CTL_DIR, f), {}) for f in sorted(os.listdir(CTL_DIR)) if f.endswith(".json")]
+
+
+def ctl_pubkey_lines(include_selftest=False):
+    """کلیدهای عمومیِ کنترلرها به شکلِ «ssh-ed25519 KEY pc-remote-ctl:ID» برای administrators_authorized_keys ِ کامپیوترها.
+    کنترلرهایی که برچسبشان با «selftest-» شروع می‌شود (آزمونِ خودکار) فقط وقتی می‌آیند که include_selftest=True؛ تا یک کلیدِ
+    آزمایشی هرگز روی کامپیوترهای واقعی مجاز نشود."""
+    out = []
+    for c in controllers():
+        if c.get("label", "").startswith("selftest-") and not include_selftest:
+            continue
+        m = KEY_RE.match(c.get("pubkey", ""))
+        if m:
+            out.append("%s %s pc-remote-ctl:%s" % (m.group(1), m.group(2), c.get("id")))
+    return out
+
+
+def sync_ctl_keys():
+    """فایلِ authorized_keys ِ کاربرِ pcctl را از روی ctl/*.json و پورتِ تونلِ کامپیوترها از نو می‌سازد.
+    هر کلید: restrict (بدونِ شِل/pty) + فقط port-forwarding به پورت‌های تونلِ کامپیوترها (permitopen) + فرمانِ اجباریِ
+    `pc-ctl` (فقط list/ping/rustdesk-exe). اگر کامپیوتری نباشد یک permitopen ِ بی‌مصرف می‌گذارد تا «همه‌جا» باز نشود."""
+    ports = [str(n["port"]) for n in nodes() if n.get("port")] or ["1"]
+    opens = ",".join('permitopen="127.0.0.1:%s"' % p for p in ports)
+    lines = []
+    for c in controllers():
+        m = KEY_RE.match(c.get("pubkey", ""))
+        if not m:
+            continue
+        lines.append('restrict,port-forwarding,%s,command="%s %s/bin/pc-ctl %s \\"${SSH_ORIGINAL_COMMAND:-none}\\"" %s %s pc-ctl:%s'
+                     % (opens, SUDO, BASE, c.get("id"), m.group(1), m.group(2), c.get("id")))
+    write_lines(CTL_KEYS, lines, owner=CTL_USER)
+
+
+# ---------------------------------------------------------------- RustDesk --------------------------------------------------
+def rd_key():
+    """کلیدِ عمومیِ سرورِ RustDesk (id_ed25519.pub) یا ''. این همان چیزی است که در فایلِ راه‌اندازی گذاشته می‌شود."""
+    try:
+        with open(os.path.join(RD_DIR, "id_ed25519.pub"), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def rd_online(ids):
+    """{شناسهٔ RustDesk: True/False/None}؛ None یعنی خودِ hbbs جواب نداد (پایین است یا فایروال)."""
+    import rdproto
+
+    ids = [i for i in ids if i]
+    try:
+        return rdproto.online(RD_HOST, RD_PORT, ids)
+    except (OSError, ValueError, ConnectionError):
+        return {i: None for i in ids}
+
+
+def server_info():
+    """اطلاعاتِ سرور که کامپیوتر/کنترلر لازم دارد (بدونِ راز): نشانی، پورتِ ssh، RustDesk (نشانی/پورت/کلیدِ عمومی)، نسخهٔ کلاینت."""
+    return {"host": PUBLIC_HOST, "ssh_port": SSH_PORT, "tunnel_user": TUNNEL_USER, "ctl_user": CTL_USER,
+            "rd_host": RD_HOST, "rd_port": RD_PORT, "rd_relay_port": RD_RELAY_PORT, "rd_key": rd_key(),
+            "rd_client_exe": RD_CLIENT_EXE, "rd_client_sha256": RD_CLIENT_SHA256, "rd_client_version": RD_CLIENT_VERSION}
+
+
+def computers_view(with_secrets=False, probe=True):
+    """نمای یکجای کامپیوترها برای `pc list --json` و pc-ctl: وضعیتِ تونل، مسیرِ مستقیم، RustDesk (شناسه/آنلاین/رمز فقط اگر
+    with_secrets). probe=False یعنی بدونِ شبکه (فقط آنچه ثبت شده)."""
+    rows = nodes()
+    online = {}
+    if probe:
+        online = rd_online([(r.get("rd") or {}).get("id") for r in rows])
+    out = []
+    for n in rows:
+        rd = n.get("rd") or {}
+        row = {"name": n.get("name"), "user": n.get("user"), "port": n.get("port"), "windows": n.get("windows", ""),
+               "computer": n.get("computer", ""), "enrolled_at": n.get("enrolled_at", ""), "host_key": n.get("host_key", ""),
+               "last_ip": n.get("last_ip", ""), "last_seen": n.get("last_seen", ""),
+               "tunnel": up(n["port"]) if (probe and n.get("port")) else None,
+               "direct": None, "rd": None}
+        d = n.get("direct")
+        if d:
+            row["direct"] = {"host": d.get("host"), "port": d.get("port"), "up": direct_up(n) if probe else None}
+        if rd.get("id"):
+            row["rd"] = {"id": rd["id"], "online": online.get(rd["id"]), "direct_port": n.get("rd_direct_port"),
+                         "version": rd.get("version", ""), "registered_at": rd.get("registered_at", "")}
+            if with_secrets:
+                row["rd"]["password"] = rd.get("password", "")
+        out.append(row)
+    return out
