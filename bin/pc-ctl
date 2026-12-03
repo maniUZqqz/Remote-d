@@ -2,7 +2,8 @@
 """pc-ctl - تنها فرمانی که کلیدِ «کنترلر» (رایانهٔ مالک، PC-Remote-Controller) روی سرور می‌تواند اجرا کند.
 
 فرمانِ اجباریِ کاربرِ `pcctl` (از راهِ sudo؛ authorized_keys را pcrlib.sync_ctl_keys می‌سازد). آرگومان‌ها:
-<شناسهٔ کنترلر> <فرمان>. فرمان‌های مجاز (هر چیزِ دیگر رد می‌شود؛ شِل ندارد):
+<شناسهٔ کنترلر> <فرمان> [<IPِ مبدأ>]. IPِ مبدأ (SSH_CLIENT) را خودِ sshd می‌دهد؛ آخرین IP ِ هر کنترلر ثبت می‌شود تا عاملِ کامپیوترهای
+«IP ثابت» آن را در فایروالِ مسیرِ مستقیم مجاز کند (pcrlib.direct_allow_ips). فرمان‌های مجاز (هر چیزِ دیگر رد می‌شود؛ شِل ندارد):
   list          JSON: {"server": ..., "computers": [...]} با وضعیتِ تونل/مستقیم/RustDesk، سلامت (health: آخرین گزارش و خطا)،
                 «از کی آفلاین» (status) و شناسه و رمزِ RustDesk ِ هر کامپیوتر
   ping          {"ok": true}
@@ -52,22 +53,32 @@ def doctor(argv):
     return 0
 
 
+def touch_ctl(ctl, cid, client_ip):
+    """زمانِ آخرین دیدنِ کنترلر و (اگر معتبر باشد) آخرین IP ِ مبدأش را ذخیره می‌کند. IP ِ نامعتبر نادیده گرفته می‌شود.
+    اگر IP ِ کنترلر عوض شده باشد، فرمانِ اجباریِ کلیدها لازم نیست عوض شود؛ فقط رکورد (ctl/ID.json) به‌روز می‌شود."""
+    ctl["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if L.valid_ip(client_ip):
+        ctl["last_ip"] = client_ip
+    L.write_atomic(os.path.join(L.CTL_DIR, os.path.basename(cid) + ".json"), json.dumps(ctl, indent=1))
+
+
 def main():
-    """نقطهٔ ورود: کنترلرِ شناخته‌شده + فرمانِ فهرستِ سفید."""
-    if len(sys.argv) != 3:
+    """نقطهٔ ورود: کنترلرِ شناخته‌شده + فرمانِ فهرستِ سفید (+ IP ِ مبدأِ اختیاری که sshd می‌دهد)."""
+    if len(sys.argv) not in (3, 4):
         say({"ok": False, "message": "usage"})
         return 2
     cid, cmd = sys.argv[1], sys.argv[2].strip()
+    client_ip = sys.argv[3].strip() if len(sys.argv) == 4 else ""
     ctl = L.read_json(os.path.join(L.CTL_DIR, os.path.basename(cid) + ".json"), None)
     if not ctl:
         say({"ok": False, "message": "unknown controller"})
         return 1
     words = cmd.split()
     if cmd == "ping":
+        touch_ctl(ctl, cid, client_ip)
         say({"ok": True, "controller": cid})
     elif cmd == "list":
-        ctl["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        L.write_atomic(os.path.join(L.CTL_DIR, cid + ".json"), json.dumps(ctl, indent=1))
+        touch_ctl(ctl, cid, client_ip)
         say({"ok": True, "server": L.server_info(), "computers": L.computers_view(with_secrets=True, probe=True)})
     elif words and words[0] == "doctor":
         return doctor(words[1:])

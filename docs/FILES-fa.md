@@ -8,7 +8,7 @@
 |---|---|
 | `README.md` | معرفی و راهنمای فارسی + English: نصب، فایل‌ها، ویندوز، کنترلر، فرمان‌ها، **عیب‌یابی و کدهای خطا**، آزمون‌ها، برداشتن، امنیت |
 | `install.sh` | نصبِ تکرارپذیرِ سمتِ سرور: کاربران (pcremote/pcenroll/pcctl/pcrd)، sshd drop-in، sudoers، کلیدِ مدیر، بسته‌های ویندوز (OpenSSH + RustDesk با SHA-256)، سرورِ RustDesk (یونیت‌های systemd)، ufw، زمان‌سنجِ آزمونِ زنده، قلابِ pre-commit. با `PCR_*` در «جعبهٔ آزمایش» اجرا می‌شود |
-| `selftest.sh` | آزمونِ سرتاسریِ سمتِ سرور با «کامپیوترِ ساختگی» و «کنترلرِ ساختگی» (۱۰۹ بررسی: ثبت، تونل، RustDesk، IP ثابت، کنترلر، کانالِ خودِ کامپیوتر (`health/diag/probe`)، `pc doctor`، `pc errors`، آزمونِ زنده و نگهبانش، ردِّ نابجاها، پاک‌سازی؛ شناسهٔ RustDesk ِ ساختگی با حلقهٔ نبض آنلاین می‌ماند) |
+| `selftest.sh` | آزمونِ سرتاسریِ سمتِ سرور با «کامپیوترِ ساختگی» و «کنترلرِ ساختگی» (122 بررسی در جعبه و 124 روی سرورِ زنده — دو بررسیِ فقط-زنده: کاربرِ `pcctl` و sudo: ثبت، تونل، RustDesk، IP ثابت (+ پرشِ مستقیم)، کنترلر (+ ثبتِ IP)، `pc doctor --fix`، کانالِ خودِ کامپیوتر (`health/diag/probe`)، `pc doctor`، `pc errors`، آزمونِ زنده و نگهبانش، ردِّ نابجاها، پاک‌سازی؛ شناسهٔ RustDesk ِ ساختگی با حلقهٔ نبض آنلاین می‌ماند) |
 | `.gitignore` | وضعیتِ زنده، کلیدها، رمزها، باینری‌ها و فایل‌های پرشدهٔ دعوت هرگز در گیت نمی‌روند |
 
 ## `bin/` (روی سرور)
@@ -17,9 +17,9 @@
 |---|---|
 | `bin/pc` | دستورِ مدیر: list (با سلامت و «از کی آفلاین») / invite / invite-ctl / revoke / `NAME` (ssh) / run / put / get / gui / rdp / upgrade / add-direct / del-direct / sync-keys / ctl / ctl-remove / rd / **doctor** (تشخیصِ فارسی، `--fix`، `--log`، `--json`) / **errors** (فهرستِ کدها، `--md`) / remove |
 | `bin/pc-enroll` | فرمانِ اجباریِ `pcenroll`: با کلیدِ دعوت: enroll / check / openssh-zip / rustdesk-exe / gui / direct / **probe** / **ping** / **diag** (کامپیوتر) و enroll-ctl (کنترلر)؛ با کلیدِ تونلِ خودِ کامپیوتر (`node:NAME`): **health** (گزارشِ عامل؛ جواب: کلیدهای کنترلر و تنظیماتِ RustDesk) و بقیه |
-| `bin/pc-ctl` | فرمانِ اجباریِ `pcctl`: فقط list / ping / **doctor NAME [--fix]** / rustdesk-exe |
+| `bin/pc-ctl` | فرمانِ اجباریِ `pcctl`: فقط list / ping / **doctor NAME [--fix]** / rustdesk-exe؛ آرگومانِ سومِ اختیاری = IP ِ مبدأ (sshd می‌دهد) که در `ctl/ID.json` ثبت می‌شود (`touch_ctl`) |
 | `bin/pc-watch` | نگهبانِ وضع (`pc-watch.timer`، هر ۲ دقیقه): «از کی» روشن/آفلاین بودنِ هر کامپیوتر و RustDesk را در `nodes/NAME.json` (`status`) می‌نویسد؛ لاگ‌های قدیمی‌تر از ۳۰ روز را پاک می‌کند |
-| `bin/pcrlib.py` | مشترک‌ها: مسیرها و `PCR_*`، JSON/فایلِ اتمی، nodes/ctl/invites، مسیرهای اتصال (مستقیم/تونل)، سنجاق کردنِ کلیدِ میزبان، کلیدهای کنترلر در `pcctl`، کلیدِ کانالِ کامپیوتر (`set_node_key`)، **فهرستِ خطا و تشخیص** (`catalog`، `classify`، `diagnose`، `run_remote_fix`)، ذخیرهٔ لاگ/عیب‌یابیِ فرستاده‌شده (`store_report`)، اطلاعاتِ RustDesk، نمای `computers_view` (سلامت، آخرین خطا، «از کی») |
+| `bin/pcrlib.py` | مشترک‌ها: مسیرها و `PCR_*`، JSON/فایلِ اتمی، nodes/ctl/invites، مسیرهای اتصال (مستقیم/تونل)، سنجاق کردنِ کلیدِ میزبان، کلیدهای کنترلر در `pcctl` (با `permitopen` ِ تونل **و نشانیِ مستقیمِ** کامپیوترهای IP ثابت: `sync_ctl_keys`، `permitopen_for`، `valid_ip`)، نشانی‌های مجازِ فایروالِ مسیرِ مستقیم (`direct_allow_ips`)، کلیدِ کانالِ کامپیوتر (`set_node_key`)، **فهرستِ خطا و تشخیص** (`catalog`، `classify`، `diagnose`، `run_remote_fix`)، ذخیرهٔ لاگ/عیب‌یابیِ فرستاده‌شده (`store_report`)، اطلاعاتِ RustDesk، نمای `computers_view` (سلامت، آخرین خطا، «از کی») |
 | `bin/rdproto.py` | کلاینتِ کوچکِ پروتکلِ RustDesk (فقط کتابخانهٔ استاندارد): online / register / relay / doctor — برای `pc list`، `pc rd` و آزمون‌ها |
 | `bin/pins.env` | نسخه + نشانی + SHA-256 ِ هر چیزِ بیرونی (OpenSSH ِ ویندوز، سرورِ RustDesk، کلاینتِ RustDesk) و نسخهٔ عامل (`AGENT_VERSION`) |
 | `bin/check-public.sh` | قلابِ pre-commit: کلید، دعوت، باینری یا حالتِ زنده در گیتِ عمومی ممنوع؛ و هر عبارتِ فایلِ محلیِ `check-public.deny` (ورودِ ویندوز، نامِ کامپیوترهای واقعی؛ بیرون از گیت) |
@@ -52,9 +52,10 @@
 |---|---|
 | `tests/sandbox.sh` | جعبهٔ آزمایشِ یک‌بارمصرف (up / test / down / all) بدونِ دست زدن به سرورِ زنده |
 | `tests/standin.sh` | یک کامپیوترِ ساختگیِ «demo-pc» و فایلِ کنترلر داخلِ جعبه، برای آزمونِ برنامهٔ ویندوزی از رایانهٔ دفتر (پورتِ sshd ِ ساختگی با `PCR_STANDIN_PORT` عوض می‌شود؛ اگر پورت گرفته باشد خطا می‌دهد؛ `down` همهٔ فایل‌هایش را برمی‌دارد) |
-| `tests/fakeps.sh` | «PowerShell ِ ساختگی» برای sshd ِ ساختگی (فرمان‌ها، همگام‌سازیِ کلیدها، scp/sftp) |
+| `tests/fakeps.sh` | «PowerShell ِ ساختگی» برای sshd ِ ساختگی (فرمان‌ها، همگام‌سازیِ کلیدها، سه تعمیرِ از راهِ دور ← `pc-remote-fix-ok` + `AK.fixes`، scp/sftp) |
 | `tests/check-windows.ps1` | تجزیهٔ PowerShell ِ هر دو قالب، پرکردنِ جاگذارها (با کدِ مشترک و فهرستِ خطا) و بررسیِ «توضیحِ فارسی برای هر تابع» (بی‌نصب) |
 | `tests/inject-windows.ps1` | تزریقِ خطا برای هر کدِ فهرست (کد، عنوان، چه نصب شود، «درستش کن»، تعمیرِ خودکار) + تشخیصِ IP + خلاصه + عامل؛ همه در `dryrun nogui` |
+| `tests/unit-windows.ps1` | آزمونِ واحدِ تابع‌های خالصِ هر دو فایلِ ویندوزی (سنجشِ IP، فهرستِ مجازِ فایروال، ترتیبِ مسیرهای کنترلر، «وصل نشد»، scp ِ قدیمی، شکستنِ آرگومان‌ها) از روی فایلِ پرشده؛ بی‌شبکه و بی‌پنجره |
 | `tests/ctl-rdconfig.ps1` | آزمونِ بی‌پنجرهٔ منطقِ تنظیمِ RustDesk ِ مالک و سبکِ scp در کنترلر، روی پوشهٔ موقت |
 | `tests/win-protocol.ps1` | درخواست‌های شبکهٔ فایلِ راه‌اندازی با `ssh.exe` ِ واقعیِ ویندوز علیه سرورِ آزمایشی (بی‌نصب) |
 

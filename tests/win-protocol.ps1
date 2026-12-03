@@ -13,6 +13,7 @@ $j = $body.IndexOf('if (($DryRun -and (Test-Inject ''PCR-E004''))')          # t
 if ($j -lt 0) { throw 'the entry point marker of the setup file was not found' }
 Invoke-Expression $body.Substring(0, $j)
 $Root = $Work                                    # scratch instead of ProgramData
+$script:TmpDir = $Work                           # Run-Native's temporary files too (it was C:\ProgramData\PCRemote on the machine running the harness)
 $ok = 0; $bad = 0
 function T($name, $cond, $info) { if ($cond) { Write-Host ('PASS ' + $name); $script:ok++ } else { Write-Host ('FAIL ' + $name + ' ' + $info); $script:bad++ } }
 

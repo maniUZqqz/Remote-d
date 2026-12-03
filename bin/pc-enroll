@@ -16,8 +16,9 @@
     kind=ctl (فایلِ کنترلرِ رایانهٔ مالک):
       enroll-ctl    stdin {"label","pubkey"} -> کلیدِ عمومیِ کنترلر در کاربرِ pcctl ثبت می‌شود؛ {"ok","id","server"}
   «node:NAME» = «کانالِ کامپیوتر» (کلیدِ تونلِ خودِ کامپیوتر؛ pcrlib.set_node_key؛ بعد از پایانِ مهلتِ دعوت هم کار می‌کند):
-      health        stdin گزارشِ سلامتِ عامل ← {"ok","server_time","tunnel_up","rd_online","ctl_pubkeys","client_ip","direct"}
-                    (کلیدهای کنترلر همین‌جا به کامپیوترهای آفلاین می‌رسد؛ IP ِ عوض‌شونده در حالتِ مستقیم خودکار به‌روز می‌شود)
+      health        stdin گزارشِ سلامتِ عامل ← {"ok","server_time","tunnel_up","rd_online","ctl_pubkeys","direct_allow","client_ip","direct"}
+                    (کلیدهای کنترلر همین‌جا به کامپیوترهای آفلاین می‌رسد؛ IP ِ عوض‌شونده در حالتِ مستقیم خودکار به‌روز می‌شود؛
+                     direct_allow = IP ِ رایانه‌های مالک که عاملِ کامپیوترِ «IP ثابت» در فایروالِ مسیرِ مستقیم مجازشان می‌کند)
       diag / probe / gui / direct / check / openssh-zip / rustdesk-exe  مثلِ بالا (بی‌نیاز از host_key؛ هویت = کلید)
 «کامپیوترِ ثبت‌شده را فقط خودش (همان کلیدِ میزبان) می‌تواند دوباره ثبت کند»: روی کانالِ دعوت gui/direct هم کلیدِ میزبان را می‌خواهند.
 هیچ‌چیزِ NMarketing را لمس نمی‌کند.
@@ -217,6 +218,7 @@ def direct(client_ip):
     if res.get("err"):
         fail(res["err"])
     n = res["node"]
+    L.sync_ctl_keys()                                              # نشانیِ مستقیمِ تازه به permitopen ِ کنترلرها برود (مسیرِ pcr-NAME-via)
     print(json.dumps({"ok": True, "host": n.get("last_ip", ""), "direct": n.get("direct"), "rd_direct_port": rd_port}))
 
 
@@ -278,8 +280,11 @@ def health(client_ip):
             dr["host"] = n["last_ip"]
             L.pin_host(dr["host"], dr["port"], n["host_key"])
     n2 = L.node_patch(node["name"], put)
+    if n2 and (n2.get("direct") or {}).get("host") != (node.get("direct") or {}).get("host"):
+        L.sync_ctl_keys()                                              # IP ِ مستقیمِ این کامپیوتر عوض شد ⇒ permitopen ِ کنترلرها هم
     print(json.dumps({"ok": True, "server_time": int(time.time()), "tunnel_up": tunnel, "rd_online": online,
                       "ctl_pubkeys": L.ctl_pubkey_lines(include_selftest=node["name"].startswith("pcr-selftest")),
+                      "direct_allow": L.direct_allow_ips(include_selftest=node["name"].startswith("pcr-selftest")),
                       "client_ip": client_ip, "agent_latest": L.AGENT_VERSION, "direct": n2.get("direct") if n2 else None,
                       "rd": {"host": L.RD_HOST, "port": L.RD_PORT, "relay": L.RD_RELAY_PORT, "key": L.rd_key()}}))
 

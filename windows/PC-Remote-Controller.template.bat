@@ -6,14 +6,15 @@ rem      registers it with the server using the invitation inside this file (val
 rem      and fetches the RustDesk client from the server when it is first needed
 rem    * the list of computers: online/offline (since when), health, last error (asked from the owner's server over SSH)
 rem    * [Screen]  the graphical desktop (RustDesk, connected to the owner's own server only; this program NEVER rewrites your own RustDesk settings)
-rem    * [Command line]  PowerShell on the computer over SSH, through the server as a jump host (or straight, for fixed-IP computers)
+rem    * [Command line]  PowerShell on the computer over SSH, through the server as a jump host (or straight, for fixed-IP computers: the
+rem      program first checks that the direct address answers from THIS PC and otherwise falls back to the tunnel, then to a jump to the direct address)
 rem    * [File transfer], [One command]
 rem    * [Diagnose]  asks the server what is wrong with a chosen computer and tells it in Persian (code PCR-Exxx, what to do, what to install);
 rem      "fix it" repairs what can be repaired from afar
 rem  Every problem is explained in Persian with a code, what to do, what to install and a "fix it" button. Log: %LOCALAPPDATA%\PCRemoteController\logs
 rem  State: %LOCALAPPDATA%\PCRemoteController (the computer list is stored encrypted for this Windows user, DPAPI). Remove: delete that folder.
 rem  Options: (none) = window | setup | list | screen NAME | run NAME COMMAND | put NAME LOCAL REMOTE | get NAME REMOTE LOCAL | diagnose [NAME]
-rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun | shot FILE.png
+rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun [put|get|run|screen NAME ...: prints the exact command lines, runs nothing] | shot FILE.png
 rem  (a path with spaces goes in double quotes:  put NAME "C:\my files\a.txt" "C:/Users/me/My Documents/a.txt")
 rem ======================================================================================================
 setlocal
@@ -69,6 +70,7 @@ $script:Computers = @()
 $script:ServerInfo = $null
 $script:Offline = $false                                # فهرست از حافظهٔ رمزشده آمده (سرور در دسترس نبود)
 $script:ListError = $null
+$script:DirectProbe = @{}                               # نتیجهٔ سنجشِ «آیا از این رایانه به نشانیِ مستقیم می‌رسیم؟» به ازای هر کامپیوتر: @{ ok; at }
 
 # «a "b c" d» ← @('a','b c','d'): بخشِ داخلِ نقل‌قول را یک تکه می‌کند و نقل‌قول را برمی‌دارد (برای مسیرِ دارای فاصله در put/get).
 function Split-Args($s) {
@@ -281,12 +283,12 @@ function Guard($title, $defaultCode, [scriptblock]$body) {
     }
 }
 
-# known_hosts (سرور + کلیدِ میزبانِ هر کامپیوتر) و ssh_config (پرش از سرور + یک نامِ مستعار برای هر کامپیوتر و برای مسیرِ مستقیم) را می‌نویسد.
+# known_hosts (سرور + کلیدِ میزبانِ هر کامپیوتر) و ssh_config (پرش از سرور + برای هر کامپیوتر: pcr-NAME = از راهِ تونل؛ و اگر IP ثابت دارد pcr-NAME-direct = مستقیم با مهلتِ کوتاه و pcr-NAME-via = پرش از سرور به نشانیِ مستقیم) را می‌نویسد.
 function Write-SshConfig {
     # فایل‌ها با هر بارِ گرفتنِ فهرست دوباره ساخته می‌شوند؛ دستی ویرایش نکنید
     $known = @($KnownHosts)
     $cfg = New-Object System.Collections.Generic.List[string]
-    $common = @('  IdentitiesOnly yes', ('  IdentityFile "{0}"' -f (Fs $KeyPath)), ('  UserKnownHostsFile "{0}"' -f (Fs $KnownPath)), '  StrictHostKeyChecking yes', '  BatchMode yes', '  ServerAliveInterval 30')
+    $common = @('  IdentitiesOnly yes', ('  IdentityFile "{0}"' -f (Fs $KeyPath)), ('  UserKnownHostsFile "{0}"' -f (Fs $KnownPath)), '  StrictHostKeyChecking yes', '  BatchMode yes', '  ServerAliveInterval 30', '  ConnectTimeout 20')
     $cfg.Add('# PC Remote Controller - written by the program; do not edit'); $cfg.Add('Host pcr-jump')
     $cfg.Add('  HostName ' + $HostName); $cfg.Add('  Port ' + $SshPort); $cfg.Add('  User ' + $CtlUser); foreach ($c in $common) { $cfg.Add($c) }
     foreach ($c in $script:Computers) {
@@ -296,8 +298,12 @@ function Write-SshConfig {
         $cfg.Add('  ProxyJump pcr-jump'); foreach ($x in $common) { $cfg.Add($x) }
         if ($c.direct -and $c.direct.host -and $c.direct.port) {
             $known += ('[{0}]:{1} {2}' -f $c.direct.host, $c.direct.port, $c.host_key)
+            # مستقیم از این رایانه (مهلتِ اتصال کوتاه: اگر فایروالِ آن کامپیوتر ما را نمی‌پذیرد زود به راهِ دیگر برویم؛ اولین مقدارِ ssh_config برنده است)
             $cfg.Add('Host pcr-' + $c.name + '-direct'); $cfg.Add('  HostName ' + $c.direct.host); $cfg.Add('  Port ' + $c.direct.port); $cfg.Add('  User ' + $c.user)
-            foreach ($x in $common) { $cfg.Add($x) }
+            $cfg.Add('  ConnectTimeout 8'); foreach ($x in $common) { $cfg.Add($x) }
+            # پرش از سرور به نشانیِ مستقیم: وقتی تونل پایین است و فایروالِ آن کامپیوتر فقط سرور را می‌پذیرد (سرور permitopen ِ این نشانی را دارد)
+            $cfg.Add('Host pcr-' + $c.name + '-via'); $cfg.Add('  HostName ' + $c.direct.host); $cfg.Add('  Port ' + $c.direct.port); $cfg.Add('  User ' + $c.user)
+            $cfg.Add('  ProxyJump pcr-jump'); foreach ($x in $common) { $cfg.Add($x) }
         }
     }
     if ($DryRun) { Dry ('write ' + $KnownPath + ' (' + $known.Count + ' lines) and ' + $CfgPath + ' (' + $cfg.Count + ' lines)'); return }
@@ -346,7 +352,11 @@ function Load-List {
             status = [pscustomobject]@{ tunnel_up = $true; since = '2026-12-03 10:00:00' }; last_seen = '2026-12-03 10:00:00'; last_ip = '203.0.113.7' },
             [pscustomobject]@{ name = 'off-pc'; user = 'user'; port = 22302; windows = 'Windows 11'; tunnel = $false; host_key = 'ssh-ed25519 AAAA'; direct = $null; rd = $null;
             health = [pscustomobject]@{ ok = $false; age_s = 7200; last_error = [pscustomobject]@{ code = 'PCR-E024'; message = 'remote port forwarding failed'; at = '2026-12-03T08:00:00' } };
-            status = [pscustomobject]@{ tunnel_up = $false; since = '2026-12-03 08:05:00' }; last_seen = '2026-12-03 08:04:00'; last_ip = '203.0.113.9' })
+            status = [pscustomobject]@{ tunnel_up = $false; since = '2026-12-03 08:05:00' }; last_seen = '2026-12-03 08:04:00'; last_ip = '203.0.113.9' },
+            [pscustomobject]@{ name = 'fixed-pc'; user = 'user'; port = 22303; windows = 'Windows 11'; tunnel = $true; host_key = 'ssh-ed25519 AAAA';
+            direct = [pscustomobject]@{ host = '203.0.113.50'; port = 2222; up = $true }; rd = [pscustomobject]@{ id = '987654321'; online = $true; password = 'yyyy' };
+            health = [pscustomobject]@{ ok = $true; age_s = 60; last_error = $null }; status = [pscustomobject]@{ tunnel_up = $true; since = '2026-12-03 09:00:00' };
+            last_seen = '2026-12-03 10:00:00'; last_ip = '203.0.113.50' })
         $script:ServerInfo = [pscustomobject]@{ rd_host = $RdHost; rd_port = $RdPort; rd_relay_port = $RdRelay; rd_key = $RdKey }
         [void](Check-Clock $null)
         return (-not $script:Offline)
@@ -373,16 +383,73 @@ function Load-List {
 # کامپیوتر روشن است؟ (تونل بالاست یا مسیرِ مستقیم جواب می‌دهد؛ از فهرستِ ذخیره‌شده (آفلاین) «نامعلوم» حساب می‌شود)
 function Is-Online($c) { return (-not $script:Offline) -and (($c.tunnel -eq $true) -or ($c.direct -and $c.direct.up -eq $true)) }
 
-# نامِ مستعارِ ssh برای رفتن به کامپیوتر: مستقیم (IP ثابت) اگر جواب می‌دهد، وگرنه پرش از راهِ سرور.
-function Host-Alias($c) {
-    # (دو نامِ مستعار در ssh_config هست: pcr-NAME و pcr-NAME-direct)
-    if ($c.direct -and $c.direct.up -eq $true) { return ('pcr-' + $c.name + '-direct') }
-    return ('pcr-' + $c.name)
+# آیا خودِ «این رایانه» (رایانهٔ مالک) به نشانیِ مستقیمِ کامپیوترِ IP ثابت می‌رسد؟ سرور فقط می‌گوید «سرور به آن می‌رسد» (direct.up)؛ ولی فایروالِ آن کامپیوتر ممکن است فقط
+# نشانیِ سرور را باز کرده باشد و رایانهٔ مالک را نه. پس یک اتصالِ TCP ِ کوتاه (۳ ثانیه) از همین رایانه می‌زنیم و نتیجه را ۹۰ ثانیه نگه می‌داریم.
+# آزمون: PCR_MOCK_DIRECT_REACH=ok|fail در dryrun؛ PCR_INJECT=PCR-E117 «باز نیست» را تزریق می‌کند. بسته بود ⇒ یک بار پیامِ فارسیِ PCR-E117 (اطلاع، نه خطا).
+function Direct-Reachable($c) {
+    if (-not ($c.direct -and $c.direct.host -and $c.direct.port)) { return $false }
+    $key = [string]$c.name
+    $hit = $script:DirectProbe[$key]
+    if ($hit -and (([DateTime]::UtcNow - $hit.at).TotalSeconds -lt 90)) { return [bool]$hit.ok }
+    $mock = Mock-Value 'DIRECT_REACH' ''
+    if ($mock) { $ok = ($mock -eq 'ok') }
+    elseif ($DryRun) { $ok = $true }
+    else { $ok = (Test-Tcp ([string]$c.direct.host) ([int]$c.direct.port) 3000) }
+    if (Test-Inject 'PCR-E117') { $ok = $false }
+    $script:DirectProbe[$key] = @{ ok = $ok; at = [DateTime]::UtcNow }
+    if (-not $ok) { [void](Report-Error 'PCR-E117' ('the direct address does not answer from this computer: ' + $c.direct.host + ':' + $c.direct.port + ' (' + $c.name + ')') ('route to ' + $c.name)) }
+    return $ok
 }
 
-# متنِ فارسیِ مسیرِ اتصال برای ستونِ فهرست (مستقیم / از راهِ سرور / —).
+# در حین کار معلوم شد مسیرِ مستقیم وصل نمی‌شود (مهلتِ ssh): تا ۹۰ ثانیهٔ بعد دوباره امتحانش نکن.
+function Direct-Mark-Failed($c) {
+    if (-not $script:DirectProbe[[string]$c.name] -or $script:DirectProbe[[string]$c.name].ok) {
+        $script:DirectProbe[[string]$c.name] = @{ ok = $false; at = [DateTime]::UtcNow }
+        [void](Report-Error 'PCR-E117' ('the direct address did not answer while connecting: ' + $c.direct.host + ':' + $c.direct.port) ('route to ' + $c.name))
+    }
+}
+
+# فهرستِ نام‌های مستعارِ ssh برای رفتن به یک کامپیوتر، به ترتیبِ اولویت (هر کدام که وصل نشد نفرِ بعدی):
+#   pcr-NAME-direct  مستقیم (فقط اگر سرور می‌گوید جواب می‌دهد «و» همین رایانه هم می‌رسد)
+#   pcr-NAME         از راهِ تونل و پرش از سرور (اگر تونل بالاست، یا کامپیوتر IP ثابت ندارد)
+#   pcr-NAME-via     پرش از سرور به نشانیِ مستقیم (وقتی تونل پایین است ولی سرور مستقیم می‌رسد)
+# اگر فهرستِ زنده نبود (سرور در دسترس نیست)، مسیرِ مستقیم هم‌چنان امتحان می‌شود (به سرور نیازی ندارد).
+function Alias-Chain($c) {
+    $n = [string]$c.name
+    $hasDirect = [bool]($c.direct -and $c.direct.host -and $c.direct.port)
+    $directUp = ($hasDirect -and $c.direct.up -eq $true) -or ($hasDirect -and $script:Offline)
+    $chain = @()
+    if ($directUp -and (Direct-Reachable $c)) { $chain += ('pcr-' + $n + '-direct') }
+    if ($c.tunnel -eq $true -or -not $directUp) { $chain += ('pcr-' + $n) }
+    if ($directUp -and -not $script:Offline) { $chain += ('pcr-' + $n + '-via') }
+    if ($chain.Count -eq 0) { $chain += ('pcr-' + $n) }
+    return $chain
+}
+
+# نامِ مستعارِ ssh برای رفتن به کامپیوتر = اولین راهِ Alias-Chain (مستقیم اگر از این رایانه هم جواب می‌دهد، وگرنه پرش از راهِ سرور).
+function Host-Alias($c) {
+    return [string]@(Alias-Chain $c)[0]
+}
+
+# آیا متنِ خطای ssh یعنی «وصل نشد» (پیش از ورود: مهلت، رد‌شدن، نبودِ مسیر، پرش ممنوع)؟ فقط در این حالت راهِ بعدی امتحان می‌شود
+# (خطای «Permission denied» یا خطای خودِ فرمان با راهِ دیگر درست نمی‌شود و فرمان هم دوباره اجرا نمی‌شود).
+function Is-ConnectFailure($errText) {
+    return ([string]$errText -match 'timed out|Connection refused|No route to host|Network is unreachable|Could not resolve|kex_exchange_identification|banner exchange|administratively prohibited|stdio forwarding failed|Connection reset')
+}
+
+# سنجشِ مسیرِ مستقیمِ همهٔ کامپیوترهای IP ثابتِ فهرست (برای نمایشِ درستِ «مسیرِ اتصال» در پنجره)؛ هر کدام حداکثر ۳ ثانیه.
+function Probe-Directs {
+    foreach ($c in @($script:Computers)) { if ($c.direct -and $c.direct.up -eq $true) { [void](Direct-Reachable $c) } }
+}
+
+# متنِ فارسیِ مسیرِ اتصال برای ستونِ فهرست (مستقیم / از راهِ سرور / —). از نتیجهٔ سنجشِ ذخیره‌شده استفاده می‌کند (خودش شبکه نمی‌زند).
 function Route-Text($c) {
-    if ($c.direct -and $c.direct.up -eq $true) { return 'مستقیم (IP ثابت)' }
+    if ($c.direct -and $c.direct.up -eq $true) {
+        $p = $script:DirectProbe[[string]$c.name]
+        if ($p -and $p.ok) { return 'مستقیم (IP ثابت)' }
+        if ($p -and -not $p.ok) { return $(if ($c.tunnel -eq $true) { 'از راهِ سرور (مستقیم از اینجا بسته)' } else { 'از راهِ سرور ← نشانیِ مستقیم' }) }
+        return 'مستقیم یا از راهِ سرور'
+    }
     if ($c.tunnel -eq $true) { return 'از راهِ سرور (تونل)' }
     return '—'
 }
@@ -433,16 +500,24 @@ function Act-Ssh($c) {
 }
 
 # دکمهٔ «فرمانِ تکی»: یک فرمانِ PowerShell را روی کامپیوتر اجرا می‌کند و {Code, Out, Err} برمی‌گرداند (در dryrun فقط چاپ).
+# مسیرها به ترتیبِ Alias-Chain امتحان می‌شوند؛ فقط وقتی «وصل نشد» (Is-ConnectFailure) نفرِ بعدی امتحان می‌شود؛ پس فرمان هیچ‌وقت دوبار اجرا نمی‌شود.
 # «Permission denied» از خودِ کامپیوتر (سرور کلید را پذیرفته) ⇒ PCR-E110: کلیدِ این رایانه هنوز روی آن کامپیوتر مجاز نشده.
 function Act-Command($c, $text) {
-    $a = ('-F "{0}" {1} {2}' -f (Fs $CfgPath), (Host-Alias $c), $text)
+    $aliases = @(Alias-Chain $c)
     if ($DryRun) {
-        Dry ('ssh ' + $a)
+        Dry ('routes to ' + $c.name + ' (tried in this order): ' + ($aliases -join ' -> '))
+        Dry ('ssh ' + ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $aliases[0], $text))
         if (Test-Inject 'PCR-E110') { [void](Report-Error 'PCR-E110' ($c.name + ': Permission denied (publickey).') ('command on ' + $c.name)) }
         return @{ Code = 0; Out = '(dry-run)'; Err = '' }
     }
     if (Refuse-If-Offline $c) { return @{ Code = 255; Out = ''; Err = 'offline' } }
-    $r = Run-Native $script:Ssh $a $null 120
+    $r = $null
+    foreach ($al in $aliases) {
+        $r = Run-Native $script:Ssh ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $al, $text) $null 120
+        if ($r.Code -eq 0 -or -not (Is-ConnectFailure $r.Err)) { break }
+        if ($al -like '*-direct') { Direct-Mark-Failed $c }
+        if ($al -ne $aliases[$aliases.Count - 1]) { Say ('[route] ' + $al + ' did not connect; trying the next route') }
+    }
     if ($r.Code -ne 0 -and ($r.Err -match 'Permission denied')) { [void](Report-Error 'PCR-E110' ($c.name + ': ' + $r.Err.Trim()) ('command on ' + $c.name)) }
     elseif ($r.Code -ne 0 -and ($r.Err -match 'Connection (closed|refused|timed out)')) { [void](Report-Error 'PCR-E103' $r.Err.Trim() ('command on ' + $c.name)) }
     return $r
@@ -457,7 +532,7 @@ function Scp-LegacyFromText($text) {
 
 # آیا scp ِ این رایانه قدیمی است؟ (یک بار سنجیده و نگه داشته می‌شود؛ در dryrun همیشه $false.)
 function Scp-Legacy {
-    if ($DryRun) { return $false }
+    if ($DryRun) { return ((Mock-Value 'SCP_LEGACY' '') -eq '1') }          # (آزمون: PCR_MOCK_SCP_LEGACY=1 یعنی انگار scp ِ قدیمی است)
     if ($null -eq $script:ScpLegacy) {
         $script:ScpLegacy = $false
         try { $r = Run-Native $script:Ssh '-V' $null 10; $script:ScpLegacy = (Scp-LegacyFromText ($r.Err + ' ' + $r.Out)) } catch { }
@@ -467,17 +542,22 @@ function Scp-Legacy {
 }
 
 # «نام‌مستعار:مسیر» را یک آرگومانِ نقل‌قول‌دار می‌کند تا مسیرِ دارای فاصله (در سمتِ کامپیوترِ راه‌دور) دو تکه نشود (scp ِ قدیمی: مسیر در تک‌نقل‌قول).
-function Scp-Remote($c, $path) {
+function Scp-Remote($alias, $path) {
     $p = [string]$path
     if (Scp-Legacy) { $p = "'" + $p.Replace("'", "''") + "'" }
-    return ('"{0}:{1}"' -f (Host-Alias $c), $p)
+    return ('"{0}:{1}"' -f $alias, $p)
+}
+
+# آرگومان‌های scp برای یک نامِ مستعار: جهتِ ارسال ($toPc) یا گرفتن؛ مسیرِ محلی و راه‌دور هر دو نقل‌قول‌دار (فاصله مشکل نمی‌سازد).
+function Scp-Args($alias, $toPc, $local, $remote) {
+    $src = $(if ($toPc) { ('"{0}"' -f $local) } else { (Scp-Remote $alias $remote) })
+    $dst = $(if ($toPc) { (Scp-Remote $alias $remote) } else { ('"{0}"' -f $local) })
+    return ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $src, $dst)
 }
 
 # دکمهٔ «انتقالِ فایل»: scp در یک پنجرهٔ PowerShell (جهتِ ارسال یا گرفتن)؛ همهٔ مسیرها نقل‌قول‌دار تا فاصله مشکل نسازد. خطا ⇒ PCR-E111 (در dryrun با تزریق).
 function Act-Copy($c, $toPc, $local, $remote) {
-    $src = $(if ($toPc) { ('"{0}"' -f $local) } else { (Scp-Remote $c $remote) })
-    $dst = $(if ($toPc) { (Scp-Remote $c $remote) } else { ('"{0}"' -f $local) })
-    $a = ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $src, $dst)
+    $a = Scp-Args (Host-Alias $c) $toPc $local $remote
     if ($NoGui -and -not $DryRun) { Dry ('scp ' + $a); return }
     if ($DryRun) { Dry ('scp ' + $a); if (Test-Inject 'PCR-E111') { [void](Report-Error 'PCR-E111' 'scp: C:/x: No such file or directory' ('file transfer ' + $c.name)) }; return }
     if (Refuse-If-Offline $c) { return }
@@ -655,7 +735,7 @@ function Apply-OurRdConfig {
 # نمی‌شود و RustDesk ِ بازِ او بسته نمی‌شود؛ فقط یک پروندهٔ همتای (peers) برای همین اتصال ساخته می‌شود (کلیدِ سرور). اگر RustDesk ِ مالک از قبل به سرورِ ما
 # اشاره کند، «--connect ID» ساده می‌رود. متنِ راهنمای «Key mismatch» (PCR-E114) در $script:ScreenHint می‌ماند و روی کنسول هم چاپ می‌شود.
 function Act-Screen($c) {
-    if (-not $c.rd -or -not $c.rd.id) { throw ('روی «' + $c.name + '» هنوز RustDesk راه‌اندازی نشده (فایلِ راه‌اندازیِ تازه را روی آن اجرا کنید یا روی سرور: pc ' + $c.name + ' upgrade).') }
+    if (-not $c.rd -or -not $c.rd.id) { throw ('RustDesk is not set up on this computer: ' + $c.name) }          # ⇒ PCR-E116 ِ فارسی (راه: pc NAME upgrade)
     if (-not $DryRun -and (Refuse-If-Offline $c)) { return }
     $v = Rd-Server-Values
     $exe = Find-RustDesk
@@ -864,7 +944,7 @@ function Show-Main($shotPath) {
             try { [void](Get-RdClient); $msg.Text = '' }
             catch { $e = Report-Error (Err-Match $_.Exception.Message 'PCR-E109') $_.Exception.Message 'RustDesk client'; $msg.Text = ($e.code + '  ' + $e.title + ' — ' + $e.todo); $msg.ForeColor = [Drawing.Color]::FromArgb(240, 190, 90) }
         }
-        if ($okList) { }
+        if ($okList) { $msg.Text = 'در حال سنجشِ مسیرِ مستقیمِ کامپیوترهای IP ثابت ...'; $f.Refresh(); Probe-Directs; $msg.Text = '' }
         elseif ($script:ListError) { $e = $script:ListError; $msg.Text = ($e.code + '  ' + $e.title + ' — ' + $e.todo + '   (دکمهٔ «عیب‌یابی» جزئیات می‌دهد)'); $msg.ForeColor = [Drawing.Color]::FromArgb(249, 138, 138) }
         & $fill
         # کامپیوتری که الان آفلاین است: «از کی» و «آخرین خطا» زیرِ فهرست
@@ -990,16 +1070,24 @@ function Cli-Mode($mode, $rest) {
         # put NAME محلی راه‌دور  |  get NAME راه‌دور محلی   (scp از راهِ سرور؛ بدونِ پنجره، نتیجه روی خروجی؛ مسیرِ دارای فاصله نقل‌قول‌دار می‌شود)
         if ($rest.Count -lt 3) { throw 'put/get: NAME و دو مسیر لازم است.' }
         if (Refuse-If-Offline $c) { return 1 }
-        $src = $(if ($mode -eq 'put') { ('"{0}"' -f $rest[1]) } else { (Scp-Remote $c $rest[1]) })
-        $dst = $(if ($mode -eq 'put') { (Scp-Remote $c $rest[2]) } else { ('"{0}"' -f $rest[2]) })
-        $r = Run-Native $script:Scp ('-F "{0}" {1} {2}' -f (Fs $CfgPath), $src, $dst) $null 300
+        $isPut = ($mode -eq 'put')
+        $lp = $(if ($isPut) { $rest[1] } else { $rest[2] }); $rp = $(if ($isPut) { $rest[2] } else { $rest[1] })
+        $aliases = @(Alias-Chain $c)
+        if ($DryRun) { Dry ('routes to ' + $c.name + ' (tried in this order): ' + ($aliases -join ' -> ')) }
+        $r = $null
+        foreach ($al in $aliases) {
+            $r = Run-Native $script:Scp (Scp-Args $al $isPut $lp $rp) $null 300
+            if ($r.Code -eq 0 -or -not (Is-ConnectFailure $r.Err)) { break }
+            if ($al -like '*-direct') { Direct-Mark-Failed $c }
+            if ($al -ne $aliases[$aliases.Count - 1]) { Say ('[route] ' + $al + ' did not connect; trying the next route') }
+        }
         if ($r.Out) { Say $r.Out.TrimEnd() }
         if ($r.Err) { Say ('stderr: ' + $r.Err.TrimEnd()) }
         if ($r.Code -ne 0) { [void](Report-Error (Err-Match $r.Err 'PCR-E111') $r.Err.Trim() ($mode + ' ' + $c.name)) }
         Say ($mode + ': exit ' + $r.Code)
         return $r.Code
     }
-    $text = Raw-After $env:PCR_ARGS 2          # «run NAME …»: از تکهٔ سوم به بعد، دقیقاً همان‌طور که تایپ شده
+    $text = (Raw-After $env:PCR_ARGS 2) -replace '(\s+(dryrun|nogui))+\s*$', ''          # «run NAME …»: از تکهٔ سوم به بعد، دقیقاً همان‌طور که تایپ شده (واژه‌های آزمونِ dryrun/nogui ته‌اش نمی‌ماند)
     if (-not $text) { $text = (@($rest | Select-Object -Skip 1) -join ' ') }
     if (-not $text) { throw 'فرمان را بدهید.' }
     $r = Act-Command $c ('"' + $text.Replace('"', '\"') + '"')
@@ -1016,6 +1104,12 @@ function Dry-Actions {
     $off = $script:Computers | Select-Object -Skip 1 -First 1
     Write-SshConfig
     Say '--- button «تصویر (گرافیکی)»'; try { Act-Screen $c } catch { [void](Report-Error (Err-Match $_.Exception.Message 'PCR-E190') $_.Exception.Message 'button تصویر') }
+    if ($off) { Say '--- button «تصویر (گرافیکی)» on a computer that has no RustDesk yet'; try { Act-Screen $off } catch { [void](Report-Error (Err-Match $_.Exception.Message 'PCR-E190') $_.Exception.Message 'button تصویر') } }
+    $fx = $script:Computers | Where-Object { $_.name -eq 'fixed-pc' } | Select-Object -First 1
+    if ($fx) {
+        Say '--- routes to a fixed-IP computer (the direct address is used only if THIS computer reaches it; then the tunnel; then a jump to the direct address)'
+        Say ('[route] ' + $fx.name + ': ' + (@(Alias-Chain $fx) -join ' -> ') + '   (column: ' + (Route-Text $fx) + ')')
+    }
     Say '--- button «RustDesk روی سرورِ ما» (only if the owner asks for it)'; try { [void](Apply-OurRdConfig) } catch { [void](Report-Error (Err-Match $_.Exception.Message 'PCR-E190') $_.Exception.Message 'button RustDesk روی سرور') }
     Say '--- button «خط فرمان (SSH)»'; Act-Ssh $c
     Say '--- button «انتقالِ فایل» (send; a path with spaces)'; Act-Copy $c $true 'C:\my files\x y.txt' ('C:/Users/' + $c.user + '/My Documents/')
@@ -1036,7 +1130,8 @@ try {
     Guard 'key' 'PCR-E102' { Ensure-Key }
     Write-BaseKnown
     Guard 'registration' 'PCR-E105' { Enroll-Controller }
-    if ($DryRun) { if (-not $NoGui) { Ensure-WinForms }; $code = Dry-Actions }
+    if ($DryRun -and $Cmd -in @('put', 'get', 'run', 'screen') -and @($Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' }).Count -ge 2) { $code = Cli-Mode $Cmd @($Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' } | Select-Object -Skip 1) }          # dryrun با آرگومانِ واقعی: همان مسیرِ خطِ فرمان، فقط چاپ (مسیرِ دارای فاصله را هم می‌آزماید)
+    elseif ($DryRun) { if (-not $NoGui) { Ensure-WinForms }; $code = Dry-Actions }
     elseif ($Cmd -eq 'setup') { $code = Setup-Controller }
     elseif ($Cmd -eq 'selftest') { $code = Self-Test ($Tokens | Select-Object -Skip 1 -First 1) }
     elseif ($Cmd -eq 'shot' -and -not $NoGui) { $code = Show-Main ($Tokens | Select-Object -Skip 1 -First 1) }

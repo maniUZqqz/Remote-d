@@ -169,4 +169,7 @@ chmod 755 "$B" "$B/bin" "$B/windows"
 chmod 755 "$B/bin/pc" "$B/bin/pc-enroll" "$B/bin/pc-ctl" "$B/bin/pc-watch" "$B/bin/check-public.sh" "$B/bin/rdproto.py" "$B/bin/live-test.sh" "$B/bin/live-test-watch.sh" 2>/dev/null || true
 install -d -m 700 "$B/nodes" "$B/invites" "$B/out" "$B/ctl" "$B/logs"
 [ "$SANDBOX" = 1 ] || ln -sf "$B/bin/pc" /usr/local/bin/pc
+# the key lines of the owner's controllers (pcctl authorized_keys) are rebuilt from ctl/*.json: an install made before v2.2 has lines without the
+# client address (the controller's last IP, used to open the fixed-IP firewall of the computers for the owner's PC) and without the fixed-IP permitopen
+( cd "$B/bin" && python3 -c "import pcrlib; pcrlib.sync_ctl_keys()" ) || echo "WARNING: could not refresh the controller key lines" >&2
 echo "PC Remote ready: pc invite  (a setup file for the computers),  pc invite-ctl  (the controller for the owner's PC)"

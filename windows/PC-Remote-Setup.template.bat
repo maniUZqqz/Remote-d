@@ -12,7 +12,8 @@ rem  Run it once (double-click; Windows asks "Yes" for Administrator rights). Va
 rem  Nothing is opened to the internet or to the local network unless this computer's IP is reachable AND you agree: this computer keeps
 rem  an encrypted tunnel to the server (@@HOST@@), and its SSH server listens only on 127.0.0.1 of this computer, keys only.
 rem  Undo everything:  PC-Remote-Setup.bat remove       Test without changing anything:  PC-Remote-Setup.bat dryrun
-rem  Options:  setup silent user=NAME | direct ssh=2222 rd=21118 from=1.2.3.4,5.6.7.8 | direct off | direct=auto | repair | health | diag | panel | guide | remove
+rem  Options:  setup silent user=NAME | direct ssh=2222 rd=21118 from=1.2.3.4,5.6.7.8 [ctl=off] | direct off | direct=auto | repair | health | diag | panel | guide | remove
+rem  (fixed-IP mode: the firewall opens for the server; the owner's own computers - known to the server as controllers - are added automatically unless from=... or ctl=off is given)
 rem  Independent of NMarketing / InstAI - it is for the whole computer.
 rem ======================================================================================================
 setlocal
@@ -209,19 +210,46 @@ function Rd-Info {
     return $null
 }
 
-# انتخاب‌هایی که با اجرای دوباره می‌مانند (settings.json) ← {direct_ssh, direct_rd, allow_from, autostart_off, ip_probe, rd_override}.
+# انتخاب‌هایی که با اجرای دوباره می‌مانند (settings.json) ← {direct_ssh, direct_rd, allow_from, allow_ctl, allow_extra, autostart_off, ip_probe, rd_override}.
+# allow_ctl: آیا نشانیِ رایانه‌های مالک (کنترلرها) هم خودکار به فهرستِ مجازِ فایروالِ مسیرِ مستقیم می‌آید؛ allow_extra: همان نشانی‌هایی که سرور گفته (ویرگولی).
 function Get-Settings {
     # پیش‌فرض: IP ثابت خاموش (۰)، شروعِ خودکار روشن
-    $s = @{ direct_ssh = 0; direct_rd = 0; allow_from = ''; autostart_off = $false; ip_probe = $null; rd_override = $null }
+    $s = @{ direct_ssh = 0; direct_rd = 0; allow_from = ''; allow_ctl = $false; allow_extra = ''; autostart_off = $false; ip_probe = $null; rd_override = $null }
     $p = Join-Path $Root 'settings.json'
     if (Test-Path -LiteralPath $p) {
         try {
             $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
             $s.direct_ssh = [int]$j.direct_ssh; $s.direct_rd = [int]$j.direct_rd; $s.allow_from = [string]$j.allow_from
+            $s.allow_ctl = $(if ($null -ne $j.allow_ctl) { [bool]$j.allow_ctl } else { ([string]$j.allow_from).Trim() -eq [string]$HostName }); $s.allow_extra = [string]$j.allow_extra
             $s.autostart_off = [bool]$j.autostart_off; $s.ip_probe = $j.ip_probe; $s.rd_override = $j.rd_override
         } catch {}
     }
     return $s
+}
+
+# آیا فهرستِ مجازِ مسیرِ مستقیم «پیش‌فرض» است (فقط نشانیِ سرور)؟ فقط آن‌وقت نشانیِ رایانه‌های مالک هم خودکار افزوده می‌شود؛ فهرستِ صریحِ کاربر (from=...) همان‌طور
+# می‌ماند، و «از هر آدرس» (خالی) چیزی برای افزودن ندارد. گزینهٔ ctl=off آن را کاملاً خاموش می‌کند.
+function Direct-Allow-Ctl($from) {
+    if ($Opt['ctl'] -eq 'off') { return $false }
+    $f = ([string]$from).Trim()
+    if (-not $f) { return $false }
+    return ($f -eq [string]$HostName)
+}
+
+# فهرستِ نشانی‌های مجازِ فایروالِ مسیرِ مستقیم (ویرگولی): allow_from + (اگر allow_ctl) allow_extra. خالی = از هر آدرس. ورودی: همان hashtable ِ Get-Settings.
+function Direct-From($s) {
+    $list = @(([string]$s.allow_from) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $list.Count) { return '' }
+    if ($s.allow_ctl -and $s.allow_extra) { foreach ($ip in (([string]$s.allow_extra) -split ',')) { $ip = $ip.Trim(); if ($ip -and ($list -notcontains $ip)) { $list += $ip } } }
+    return ($list -join ',')
+}
+
+# آیا این متن یک نشانیِ IP ِ «درست» است؟ (IPv4 چهاربخشی با هر بخش ≤ ۲۵۵، یا IPv6)؛ هرچه از سرور بیاید پیش از رسیدن به فایروال با این سنجیده می‌شود.
+function Test-IpText($t) {
+    $t = ([string]$t).Trim()
+    if ($t -match '^(\d{1,3}\.){3}\d{1,3}$') { return (@($t -split '\.' | Where-Object { [int]$_ -gt 255 }).Count -eq 0) }
+    $o = $null
+    return (($t -match '^[0-9a-fA-F:]{3,45}$') -and ($t.Split(':').Count -ge 3) -and [Net.IPAddress]::TryParse($t, [ref]$o))
 }
 
 # انتخاب‌ها را در settings.json می‌نویسد. ورودی: همان hashtable ِ Get-Settings.
@@ -264,7 +292,7 @@ function Direct-Text {
     $t = @()
     if ($s.direct_ssh) { $t += ('SSH روی پورتِ ' + $s.direct_ssh + ' (فقط با کلید)') }
     if ($s.direct_rd) { $t += ('RustDesk مستقیم روی پورتِ ' + $s.direct_rd) }
-    $f = $(if ($s.allow_from) { ' · فقط از: ' + $s.allow_from } else { ' · از هر آدرس' })
+    $f = $(if ($s.allow_from) { ' · فقط از: ' + (Direct-From $s) + $(if ($s.allow_ctl) { ' (سرور + رایانه‌های مالک که سرور می‌شناسد؛ خودکار به‌روز می‌شود)' } else { '' }) } else { ' · از هر آدرس' })
     return ('حالتِ IP ثابت روشن: ' + ($t -join ' و ') + $f)
 }
 
@@ -479,7 +507,8 @@ function Dry-Reply($request) {
         'check'  { return [pscustomobject]@{ ok = $true; message = 'SSH-2.0-dry'; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } }
         'probe'  { return [pscustomobject]@{ ok = $true; reachable = ((Mock-Value 'PROBE' 'blocked') -eq 'reachable'); ip = '203.0.113.7'; port = 2222 } }
         'health' { return [pscustomobject]@{ ok = $true; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); tunnel_up = $true; rd_online = $true;
-                   ctl_pubkeys = @('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN pc-remote-ctl:dryrun'); client_ip = '203.0.113.7' } }
+                   ctl_pubkeys = @('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN pc-remote-ctl:dryrun'); client_ip = '203.0.113.7';
+                   direct_allow = @('198.51.100.7', 'not-an-ip', '999.1.1.1') } }
         default  { return [pscustomobject]@{ ok = $true; message = 'dry-run' } }
     }
 }
@@ -927,10 +956,12 @@ function Apply-Direct($dSsh, $dRd, $dFrom) {
         Inject-Throw 'PCR-E040' 'New-NetFirewallRule : the firewall rule could not be created'
         $s0 = Get-Settings
         $s0.direct_ssh = [int]$dSsh; $s0.direct_rd = [int]$dRd; $s0.allow_from = [string]$dFrom
+        $s0.allow_ctl = (Direct-Allow-Ctl $dFrom); if (-not $s0.allow_ctl) { $s0.allow_extra = '' }          # فهرستِ پیش‌فرض (فقط سرور) بعداً با نشانیِ رایانه‌های مالک گسترش می‌یابد
         Save-Settings $s0
         Configure-Sshd ([int]$dSsh)
-        if ($dSsh -gt 0) { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $dSsh $dFrom } else { Fw-Remove $FwSsh }
-        if ($dRd -gt 0) { Fw-Rule $FwRd 'PC Remote - RustDesk direct IP' $dRd $dFrom } else { Fw-Remove $FwRd }
+        $fromAll = Direct-From $s0
+        if ($dSsh -gt 0) { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $dSsh $fromAll } else { Fw-Remove $FwSsh }
+        if ($dRd -gt 0) { Fw-Rule $FwRd 'PC Remote - RustDesk direct IP' $dRd $fromAll } else { Fw-Remove $FwRd }
         if ((Test-Path -LiteralPath $RdPath) -or $DryRun) {
             $ni = Node-Info
             Svc 'Stop' $RdService
@@ -1027,6 +1058,25 @@ function Sync-CtlKeys($lines) {
     if (($cur -join "`n") -eq ((@($lines) | Sort-Object) -join "`n")) { return $false }
     W-Text $AdminKeys (((@($keep) + $lines) -join "`n") + "`n") $Utf8
     Lock-Down $AdminKeys
+    return $true
+}
+
+# کامپیوترِ «IP ثابت»: قاعدهٔ فایروالِ مسیرِ مستقیم (SSH و RustDesk) به‌طورِ پیش‌فرض فقط نشانیِ سرور را می‌پذیرد، پس رایانهٔ مالک مستقیم وصل نمی‌شد. سرور در پاسخِ health
+# نشانیِ آخرِ رایانه‌های مالک (کنترلرهای ثبت‌شده) را می‌دهد؛ این تابع آن‌ها را (فقط اگر فهرستِ مجاز «پیش‌فرض» است؛ Direct-Allow-Ctl) به قاعده‌ها می‌افزاید.
+# ورودی: نشانی‌های سرور. برمی‌گرداند آیا قاعده‌ها عوض شد. نشانیِ نامعتبر نادیده گرفته می‌شود؛ حداکثر ۱۰ نشانی.
+function Sync-DirectAllow($ips) {
+    $s = Get-Settings
+    if (-not ($s.direct_ssh -gt 0 -or $s.direct_rd -gt 0) -or -not $s.allow_ctl -or -not ([string]$s.allow_from).Trim()) { return $false }
+    $have = @(([string]$s.allow_from) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $extra = @($ips | Where-Object { $_ -and (Test-IpText $_) } | ForEach-Object { ([string]$_).Trim() } | Where-Object { $have -notcontains $_ } | Select-Object -Unique | Select-Object -First 10)
+    $cur = @(([string]$s.allow_extra) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ((($extra | Sort-Object) -join ',') -eq (($cur | Sort-Object) -join ',')) { return $false }
+    $s.allow_extra = ($extra -join ',')
+    Save-Settings $s
+    $from = Direct-From $s
+    Say ('    fixed-IP firewall: the rules now allow ' + $from)
+    if ($s.direct_ssh -gt 0) { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $s.direct_ssh $from }
+    if ($s.direct_rd -gt 0) { Fw-Rule $FwRd 'PC Remote - RustDesk direct IP' $s.direct_rd $from }
     return $true
 }
 
@@ -1183,7 +1233,7 @@ function Run-Health($interactive, $noDiag) {
     # ۶) فایروالِ حالتِ IP ثابت
     if ($set.direct_ssh -gt 0 -and -not $DryRun) {
         $fr = Get-NetFirewallRule -Name $FwSsh -ErrorAction SilentlyContinue
-        if (-not $fr) { try { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $set.direct_ssh $set.allow_from; Repaired 'the fixed-IP firewall rule was created again' } catch { [void](Report-Error 'PCR-E040' $_.Exception.Message 'agent: firewall rule') } }
+        if (-not $fr) { try { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $set.direct_ssh (Direct-From $set); Repaired 'the fixed-IP firewall rule was created again' } catch { [void](Report-Error 'PCR-E040' $_.Exception.Message 'agent: firewall rule') } }
     }
 
     # ۷) سلامتِ خودِ عامل: کارِ سلامت‌سنج و فایلِ agent.ps1
@@ -1207,6 +1257,7 @@ function Run-Health($interactive, $noDiag) {
             if ($replyH.ok) {
                 Say ('    reported to the server (tunnel_up=' + $replyH.tunnel_up + ', rd_online=' + $replyH.rd_online + ')')
                 if (Sync-CtlKeys @($replyH.ctl_pubkeys)) { Repaired 'the owner''s controller keys were updated from the server' }
+                if (Sync-DirectAllow @($replyH.direct_allow)) { Repaired ('the fixed-IP firewall now also allows the owner''s computer: ' + (Get-Settings).allow_extra) }
                 if ($replyH.rd -and $replyH.rd.key -and $RdKey -and ([string]$replyH.rd.key -ne (Rd-Server).key -or [int]$replyH.rd.port -ne (Rd-Server).port -or [string]$replyH.rd.host -ne (Rd-Server).host)) {
                     $set = Get-Settings; $set.rd_override = @{ host = [string]$replyH.rd.host; port = [int]$replyH.rd.port; relay = [int]$replyH.rd.relay; key = [string]$replyH.rd.key }; Save-Settings $set
                     if ($ri -and (Test-Path -LiteralPath $RdPath)) { Write-RdConfig ([string]$ni.user) $set.direct_rd; Svc 'Restart' $RdService; Repaired 'the RustDesk server settings changed on the server: applied' }

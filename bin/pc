@@ -271,6 +271,7 @@ def cmd_add_direct(args):
     if len(args) == 4:
         n["rd_direct_port"] = int(args[3])
     L.node_save(n)
+    L.sync_ctl_keys()                                                   # نشانیِ مستقیم به permitopen ِ کنترلرها (مسیرِ pcr-NAME-via)
     if L.direct_up(n, 5):
         code, out = L.ssh_run(n, "Write-Output pc-remote-ok", timeout=40, via=("direct", host, port))
         print("saved; direct %s:%d answers%s" % (host, port, " and the key login works" if "pc-remote-ok" in out else
@@ -287,6 +288,7 @@ def cmd_del_direct(name):
     n.pop("direct", None)
     n.pop("rd_direct_port", None)
     L.node_save(n)
+    L.sync_ctl_keys()
     print("%s: only the tunnel from now on" % n["name"])
 
 

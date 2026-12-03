@@ -139,6 +139,34 @@ out=$($PC doctor pcr-selftest); has "pc doctor: Persian diagnosis of the reporte
 has "pc doctor: says what to do" "$out" "چه کنید"
 has "pc doctor: the clock problem (PCR-E205)" "$out" "PCR-E205"
 out=$($PC doctor pcr-selftest --json); has "pc doctor --json: findings with codes" "$out" '"code": "PCR-E205"'
+rm -f "$T/authkeys.fixes"
+out=$($PC doctor pcr-selftest --fix); has "pc doctor --fix: the safe remote fix «resync-time» (clock, PCR-E205) ran on the computer and reported success" "$out" "تعمیر resync-time: انجام شد"
+has "pc doctor --fix: the safe remote fix «agent-health» (tunnel, PCR-E024) ran on the computer and reported success" "$out" "تعمیر agent-health: انجام شد"
+has "pc doctor --fix: the computer (stand-in) really received both scripts" "$(sort "$T/authkeys.fixes" 2>/dev/null | tr '\n' ' ')" "agent-health resync-time"
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.run_remote_fix: an unknown fix id and a fix on a computer with no route are refused, not run" || bad "pcrlib.run_remote_fix refusals" ""
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+n = L.node_load("pcr-selftest")
+assert L.run_remote_fix(n, "rm-rf") == (False, "unknown fix")
+assert set(L.REMOTE_FIXES) == {"agent-health", "restart-rustdesk", "resync-time"}
+n2 = dict(n); n2["port"] = 1                                    # no tunnel on port 1 and no direct address: nothing to run on
+n2.pop("direct", None)
+ok, text = L.run_remote_fix(n2, "resync-time")
+assert ok is False, text
+PYEOF
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib: address validation for the firewall list and the jump permission (IPv4/IPv6/host names only, nothing else)" || bad "pcrlib address validation" ""
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+assert L.valid_ip("1.2.3.4") and L.valid_ip("2001:db8::1") and L.valid_ip("::1")
+for bad in ("999.1.1.1", "1.2.3.4;id", "", "1", "1.2.3", "a b", "1.2.3.4,5.6.7.8", "$(id)"):
+    assert not L.valid_ip(bad), bad
+assert L.permitopen_for("1.2.3.4", 2222) == 'permitopen="1.2.3.4:2222"'
+assert L.permitopen_for("2001:db8::1", 2222) == 'permitopen="[2001:db8::1]:2222"'
+assert L.permitopen_for("pc.example.org", 22) == 'permitopen="pc.example.org:22"'
+assert L.permitopen_for("a;b", 22) == "" and L.permitopen_for("1.2.3.4", 0) == "" and L.permitopen_for("1.2.3.4", 70000) == ""
+PYEOF
 out=$(printf '{"kind":"agent","computer":"PCR-SELFTEST","log":"line-one\\nline-two-tail","diagnostics":{"os":"Windows test"},"last_error":{"code":"PCR-E024","message":"m"}}' | ssh "${N[@]}" "$U_ENR@$HOST" diag); has "diag stored through the computer's channel" "$out" '"stored"'
 out=$($PC doctor pcr-selftest --log); has "pc doctor --log: the log the computer sent" "$out" "line-two-tail"
 out=$(printf '{"kind":"setup","computer":"UNENROLLED-PC","log":"enroll failed here","last_error":{"code":"PCR-E021","message":"expired"}}' | ssh "${O[@]}" "$U_ENR@$HOST" diag); has "diag through the invitation (a computer that never enrolled)" "$out" '"stored"'
@@ -241,10 +269,16 @@ out=$($PC sync-keys pcr-selftest); has "sync-keys: the controller key reaches th
 has "the stand-in authorizes the controller key" "$(cat "$T/authkeys")" "pc-remote-ctl:$CTLID"
 C=(-i "$T/ctl_key" -p "$SSHP" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/ctlinv_known" -o ConnectTimeout=15)
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" list); has "ctl list: the computer" "$out" '"name": "pcr-selftest"'
+o2=$($PC ctl); has "ctl list records the controller's address (the fixed-IP computers' firewalls use it for the owner's PC)" "$o2" "from $HOST"
+o2=$(echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health); has "health reply: direct_allow carries the controller's address (the agent adds it to its fixed-IP firewall rule)" "$o2" "\"direct_allow\": [\"$HOST\"]"
 has "ctl list: the RustDesk password (for the owner)" "$out" "$PW"
 has "ctl list: the client pin" "$out" '"rd_client_exe"'
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" ping); has "ctl ping" "$out" '"ok": true'
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" "doctor pcr-selftest"); has "ctl doctor: the Persian diagnosis as JSON (for the controller's Diagnose button)" "$out" '"findings"'
+echo '{"version":"2.1.0","ok":true,"checks":{},"clock_skew_s":900}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null          # a clock problem to be fixed from the controller
+rm -f "$T/authkeys.fixes"
+out=$(ssh "${C[@]}" "$U_CTL@$HOST" "doctor pcr-selftest --fix"); has "ctl doctor --fix: the controller's «تعمیر از راهِ دور» runs the safe fixes and gets the JSON result" "$out" '"id": "resync-time", "ok": true'
+has "ctl doctor --fix: the stand-in received the fix script through the server" "$(cat "$T/authkeys.fixes" 2>/dev/null | tr '\n' ' ')" "resync-time"
 has "ctl list: health and since-when for the controller" "$(ssh "${C[@]}" "$U_CTL@$HOST" list)" '"health"'
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'doctor x; id' 2>&1); has "ctl doctor: injection is refused" "$out" "usage"
 out=$(ssh "${C[@]}" "$U_CTL@$HOST" 'doctor nobody-here' 2>&1); has "ctl doctor: unknown computer" "$out" "unknown computer"
@@ -295,6 +329,26 @@ out=$(scp -F "$T/ctl_ssh_config" -q "$T/up.txt" "pcr-target:/tmp/pcr-selftest-up
 has "file transfer through the jump host: scp up and down, same bytes" "$out" "SAME"; rm -f /tmp/pcr-selftest-up.txt
 out=$(ssh -F "$T/ctl_ssh_config" pcr-wrong hostname 2>&1); hasnt "a jump to any other port (22) is refused" "$out" "fake-ps"
 out=$(ssh -F "$T/ctl_ssh_config" pcr-self hostname 2>&1); hasnt "a jump to the server's own sshd port is refused" "$out" "fake-ps"
+# fixed-IP computer whose firewall lets only the SERVER in: the owner's PC reaches its direct address through the server (alias pcr-NAME-via = ProxyJump to the direct address)
+$PC add-direct pcr-selftest 127.0.0.1 2299 21118 >/dev/null
+echo "[127.0.0.1]:2299 $HKLINE" >> "$T/ctl_known"
+cat >> "$T/ctl_ssh_config" <<CFG
+Host pcr-via
+  HostName 127.0.0.1
+  Port 2299
+  User root
+  ProxyJump pcr-jump
+  IdentityFile $T/ctl_key
+  IdentitiesOnly yes
+  UserKnownHostsFile $T/ctl_known
+  StrictHostKeyChecking yes
+  BatchMode yes
+CFG
+has "the controller's key line allows the fixed-IP computer's direct address (host:port) for the jump" "$(cat /var/lib/$U_CTL/.ssh/authorized_keys)" 'permitopen="127.0.0.1:2299"'
+has "the controller's key line passes the client address to pc-ctl" "$(cat /var/lib/$U_CTL/.ssh/authorized_keys)" 'SSH_CLIENT'
+out=$(ssh -F "$T/ctl_ssh_config" pcr-via hostname 2>&1); has "tunnel not needed: the controller reaches the direct address through the server as jump host (alias pcr-NAME-via)" "$out" "fake-ps: hostname"
+$PC del-direct pcr-selftest >/dev/null
+out=$(ssh -F "$T/ctl_ssh_config" pcr-via hostname 2>&1); hasnt "after del-direct the jump to that address is refused again (permitopen follows the record)" "$out" "fake-ps"
 out=$(ssh "${C[@]}" -o ExitOnForwardFailure=yes -N -R 127.0.0.1:24999:127.0.0.1:22 "$U_CTL@$HOST" 2>&1 | tail -1); has "the controller cannot open a reverse forward" "$out" "orward"
 
 echo "=== 7b. the live test (bin/live-test.sh) and its watcher, against the stand-in (now with RustDesk registered)"

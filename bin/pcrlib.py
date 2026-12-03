@@ -578,20 +578,74 @@ def ctl_pubkey_lines(include_selftest=False):
     return out
 
 
+IPV4_RE = re.compile(r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$")
+IPV6_RE = re.compile(r"^[0-9a-fA-F:]{2,45}$")
+
+
+def valid_ip(ip):
+    """آیا `ip` یک نشانیِ IPv4 یا IPv6 ِ «ساده» است؟ (فقط رقم/نقطه/دونقطه؛ هر بخشِ IPv4 ≤ ۲۵۵؛ برای IPv6 دست‌کم یک «:»).
+    نشانیِ ctl و کامپیوتر به قاعدهٔ فایروالِ ویندوز و permitopen ِ sshd می‌رسد؛ پس هرچه شکلِ نشانی ندارد رد می‌شود."""
+    ip = str(ip or "").strip()
+    if IPV4_RE.match(ip):
+        return all(0 <= int(x) <= 255 for x in ip.split("."))
+    return bool(IPV6_RE.match(ip)) and ip.count(":") >= 2
+
+
+def permitopen_for(host, port):
+    """یک گزینهٔ `permitopen="host:port"` برای authorized_keys (IPv6 داخلِ [] می‌رود؛ نامِ دامنه هم می‌شود)؛ نامعتبر ⇒ ''."""
+    host = str(host or "").strip()
+    if not 1 <= int(port) <= 65535:
+        return ""
+    if valid_ip(host):
+        return 'permitopen="%s:%d"' % (("[%s]" % host) if ":" in host else host, int(port))
+    if HOST_RE.match(host):
+        return 'permitopen="%s:%d"' % (host, int(port))
+    return ""
+
+
 def sync_ctl_keys():
     """فایلِ authorized_keys ِ کاربرِ pcctl را از روی ctl/*.json و پورتِ تونلِ کامپیوترها از نو می‌سازد.
     هر کلید: restrict (بدونِ شِل/pty) + فقط port-forwarding به پورت‌های تونلِ کامپیوترها (permitopen) + فرمانِ اجباریِ
-    `pc-ctl` (فقط list/ping/rustdesk-exe). اگر کامپیوتری نباشد یک permitopen ِ بی‌مصرف می‌گذارد تا «همه‌جا» باز نشود."""
+    `pc-ctl` (فقط list/ping/doctor/rustdesk-exe). اگر کامپیوتری نباشد یک permitopen ِ بی‌مصرف می‌گذارد تا «همه‌جا» باز نشود.
+    برای کامپیوترِ «IP ثابت» نشانیِ مستقیمش (host:port) هم مجاز است: وقتی فایروالِ آن کامپیوتر فقط سرور را می‌پذیرد و رایانهٔ مالک
+    نمی‌تواند مستقیم برود، کنترلر از راهِ همین سرور به نشانیِ مستقیم وصل می‌شود (نامِ مستعارِ pcr-NAME-via، بی‌نیاز از تونل).
+    نشانیِ مبدأ (${SSH_CLIENT%% *}) هم به pc-ctl داده می‌شود تا آخرین IP ِ کنترلر ثبت شود (برای فایروالِ مسیرِ مستقیم)."""
     ports = [str(n["port"]) for n in nodes() if n.get("port")] or ["1"]
-    opens = ",".join('permitopen="127.0.0.1:%s"' % p for p in ports)
+    opens = ['permitopen="127.0.0.1:%s"' % p for p in ports]
+    for n in nodes():
+        d = n.get("direct") or {}
+        if d.get("host") and d.get("port"):
+            o = permitopen_for(d["host"], d["port"])
+            if o and o not in opens:
+                opens.append(o)
+    opens = ",".join(opens)
     lines = []
     for c in controllers():
         m = KEY_RE.match(c.get("pubkey", ""))
         if not m:
             continue
-        lines.append('restrict,port-forwarding,%s,command="%s %s/bin/pc-ctl %s \\"${SSH_ORIGINAL_COMMAND:-none}\\"" %s %s pc-ctl:%s'
+        lines.append('restrict,port-forwarding,%s,command="%s %s/bin/pc-ctl %s \\"${SSH_ORIGINAL_COMMAND:-none}\\" \\"${SSH_CLIENT%%%% *}\\"" %s %s pc-ctl:%s'
                      % (opens, SUDO, BASE, c.get("id"), m.group(1), m.group(2), c.get("id")))
     write_lines(CTL_KEYS, lines, owner=CTL_USER)
+
+
+def direct_allow_ips(max_age_days=30, limit=10, include_selftest=False):
+    """نشانی‌های IP ِ «رایانه‌های مالک» (کنترلرها) که اخیراً به سرور وصل شده‌اند (آخرین last_ip ِ هر کنترلرِ ثبت‌شده، تا max_age_days روز پیش،
+    حداکثر `limit` تا، تکراری‌ها یک بار). عاملِ هر کامپیوترِ «IP ثابت» از راهِ پاسخِ health این‌ها را به قاعدهٔ فایروالِ مسیرِ مستقیمش
+    می‌افزاید تا رایانهٔ مالک بتواند مستقیم وصل شود. کنترلرهای آزمایشی (برچسبِ selftest-) فقط با include_selftest می‌آیند (مثلِ ctl_pubkey_lines)، و نشانیِ نامعتبر هرگز."""
+    cut = time.time() - max_age_days * 86400
+    out = []
+    for c in sorted(controllers(), key=lambda x: x.get("last_seen", ""), reverse=True):
+        if c.get("label", "").startswith("selftest-") and not include_selftest:
+            continue
+        ip = str(c.get("last_ip") or "").strip()
+        try:
+            seen = time.mktime(time.strptime(c.get("last_seen") or c.get("enrolled_at") or "", "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            seen = 0
+        if valid_ip(ip) and seen >= cut and ip not in out:
+            out.append(ip)
+    return out[:limit]
 
 
 # ---------------------------------------------------------------- RustDesk --------------------------------------------------
