@@ -57,6 +57,12 @@ $d = Ask-Server 'direct' @{ name = $info.name; host_key = $hostLine; ssh_port = 
 T 'direct request accepted' ($d.ok -eq $true) ($d | ConvertTo-Json -Compress)
 $d0 = Ask-Server 'direct' @{ name = $info.name; host_key = $hostLine; ssh_port = 0; rd_port = 0 }
 T 'direct off accepted' ($d0.ok -eq $true) ($d0 | ConvertTo-Json -Compress)
+# the computer's own channel (its tunnel key, no invitation): the health report and the reply the agent depends on
+$hr = Ask-Server 'health' @{ version = $AgentVersion; ok = $true; windows = 'wintest'; checks = @{}; repairs = @(); local_ips = @('192.168.1.5'); clock_skew_s = 1; disk_free_mb = 5000; rd_id = ''; uptime_h = 1; boot = $false } 'node'
+T 'health through the computer''s own channel: ok, tunnel state, controller keys' (($hr.ok -eq $true) -and ($null -ne $hr.PSObject.Properties['tunnel_up']) -and ($null -ne $hr.PSObject.Properties['ctl_pubkeys'])) ($hr | ConvertTo-Json -Compress -Depth 4)
+$da = @($hr.direct_allow)
+T 'health reply: direct_allow (the owner''s computers the server knows) holds only valid addresses' (($null -ne $hr.PSObject.Properties['direct_allow']) -and (@($da | Where-Object { -not (Test-IpText $_) }).Count -eq 0)) ($da -join ',')
+Write-Host ('   direct_allow entries: ' + $da.Count)
 
 # generated texts
 $toml = Rd-Toml 0
