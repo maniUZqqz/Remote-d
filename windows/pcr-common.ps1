@@ -1,13 +1,37 @@
 # ======================================================================================================
-# pcr-common.ps1 - کدِ مشترکِ PowerShell ِ PC-Remote-Setup و PC-Remote-Controller (PC Remote نسخهٔ ۲.۱).
+# pcr-common.ps1 - کدِ مشترکِ PowerShell ِ PC-Remote-Setup و PC-Remote-Controller (PC Remote نسخهٔ ۲.۲).
 # `pc invite` / `pc invite-ctl` این فایل را در جای «جاگذارِ کدِ مشترک» داخلِ هر قالب می‌گذارد؛ پس هر فایلِ .bat خودش کامل است.
 # چه دارد: فهرستِ خطاهای فارسی (کد ⇒ چه شد/علت/چه کنید/چه نصب شود/«درستش کن»)، لاگِ چرخشی، تلاشِ دوباره با backoff،
 #   شناختنِ خطا از متنِ خام، پنجرهٔ خطای فارسی با دکمهٔ «درستش کن»، «تزریقِ خطا» برای آزمون، اجرای برنامه‌های کنسولی، ابزارهای شبکه.
-# متغیرهایی که قالبِ میزبان باید پیش از این بخش بگذارد: $DryRun  $Silent  $NoGui  $Utf8  $Area ('setup' | 'controller')  $script:TmpDir
+# متغیرهایی که قالبِ میزبان باید پیش از این بخش بگذارد: $DryRun  $Silent  $NoGui  $Utf8  $Area ('setup' | 'controller')  $script:TmpDir  $Tokens
 # $NoGui (آرگومانِ «nogui» یا PCR_NOGUI=1): هیچ پنجره/مرورگر/برنامهٔ گرافیکی هرگز باز نشود (آزمونِ بی‌مزاحمت روی رایانهٔ مالک)؛ هر کاری که پنجره می‌خواست فقط چاپ می‌شود.
 # تابعِ تعمیرِ میزبان: Fix-Action($id, $err) ← $true/$false (هر قالب مجموعهٔ «درستش کن»های خودش را دارد).
 # ======================================================================================================
-try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+
+# ---------------------------------------------------------------- کنسول (UTF-8) --------------------------------------------
+# آیا خروجیِ استانداردِ این پردازه یک «فایلِ روی دیسک» است (نه کنسول، نه pipe)؟ با GetFileType ِ ویندوز (FILE_TYPE_DISK = 1). هر خطا ⇒ $false.
+# (Add-Type فقط وقتی لازم است و فقط یک بار در هر پردازه؛ برای عاملِ سلامت — که کنسول ندارد — هرگز صدا زده نمی‌شود.)
+function Stdout-IsFile {
+    try {
+        if (-not ('PcrWin.Native' -as [type])) {
+            Add-Type -Namespace PcrWin -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetFileType(System.IntPtr h);'
+        }
+        return ([PcrWin.Native]::GetFileType([PcrWin.Native]::GetStdHandle(-11)) -eq 1)
+    } catch { return $false }
+}
+
+# کنسول را UTF-8 (بدونِ BOM) می‌کند تا فارسی درست چاپ شود (در v2.1 فارسیِ خروجیِ هدایت‌شده «Ø³Ø±ÙˆØ±...» می‌شد). اگر خروجی به یک **فایل** هدایت شده
+# (`PC-Remote-Setup.bat setup > out.txt`) در آغازِ آن یک BOM ِ UTF-8 هم می‌نویسد تا Notepad / Get-Content فایل را درست بخوانند؛ برای pipe (مثلِ
+# ssh) و کنسولِ واقعی BOM نمی‌گذارد. هر خطا بی‌صدا نادیده گرفته می‌شود (کارِ SYSTEM کنسول ندارد). برای «health» هیچ‌کدامِ BOM/Add-Type اجرا نمی‌شود.
+function Init-Console {
+    try { $enc = New-Object Text.UTF8Encoding $false; [Console]::OutputEncoding = $enc; $global:OutputEncoding = $enc } catch { }
+    try {
+        if (-not ($Tokens -contains 'health') -and [Console]::IsOutputRedirected -and (Stdout-IsFile)) {
+            $bom = [byte[]](0xEF, 0xBB, 0xBF); $o = [Console]::OpenStandardOutput(); $o.Write($bom, 0, 3); $o.Flush()
+        }
+    } catch { }
+}
+Init-Console
 
 # فهرستِ خطاها (JSON؛ تنها منبعِ آن windows/errors.json روی سرور است و pc invite آن را اینجا می‌گذارد تا بدونِ اینترنت هم پیام‌ها باشند).
 $ErrCatalogRaw = @'
@@ -22,7 +46,8 @@ $script:LogFile = $null                                                 # فای
 $script:LogTail = New-Object System.Collections.Generic.List[string]    # ته‌ِ لاگ در حافظه (برای فرستادن به سرور)
 
 # ---------------------------------------------------------------- لاگ ----------------------------------------------------
-# پوشهٔ لاگ را می‌سازد و فایلِ قبلی را «چرخش» می‌دهد (بالای ۱ مگابایت ⇒ name.1.log … name.4.log). در dryrun، تنها اگر PCR_LOG_DIR داده شده بنویسد.
+# پوشهٔ لاگ را می‌سازد، فایلِ قبلی را «چرخش» می‌دهد (بالای ۱ مگابایت ⇒ name.1.log … name.4.log) و مطمئن می‌شود فایل «UTF-8 با BOM» است.
+# در dryrun، تنها اگر PCR_LOG_DIR داده شده بنویسد.
 function Log-Init($dir, $name) {
     if ($env:PCR_LOG_DIR) { $dir = $env:PCR_LOG_DIR } elseif ($DryRun) { $script:LogFile = $null; return }
     try {
@@ -33,6 +58,14 @@ function Log-Init($dir, $name) {
             Remove-Item -LiteralPath (Join-Path $dir ($stem + '.4.log')) -Force -ErrorAction SilentlyContinue
             foreach ($i in 3, 2, 1) { if (Test-Path -LiteralPath (Join-Path $dir ($stem + '.' + $i + '.log'))) { Move-Item -LiteralPath (Join-Path $dir ($stem + '.' + $i + '.log')) -Destination (Join-Path $dir ($stem + '.' + ($i + 1) + '.log')) -Force } }
             Move-Item -LiteralPath $f -Destination (Join-Path $dir ($stem + '.1.log')) -Force
+        }
+        # فایلِ لاگ همیشه «UTF-8 با BOM» است (v2.2): Notepad/Get-Content ِ ویندوز بی‌BOM را ANSI می‌خوانند و فارسی خراب می‌شد (و لاگِ فرستاده‌شده به سرور هم).
+        $bom = [byte[]](0xEF, 0xBB, 0xBF)
+        if (-not (Test-Path -LiteralPath $f) -or (Get-Item -LiteralPath $f).Length -eq 0) { [IO.File]::WriteAllBytes($f, $bom) }
+        else {
+            $head = New-Object byte[] 3
+            $fs = [IO.File]::OpenRead($f); try { [void]$fs.Read($head, 0, 3) } finally { $fs.Close() }
+            if (-not ($head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF)) { [IO.File]::WriteAllBytes($f, ($bom + [IO.File]::ReadAllBytes($f))) }       # لاگِ قدیمی (بی‌BOM، همان UTF-8) ← با BOM
         }
         $script:LogFile = $f
     } catch { $script:LogFile = $null }
@@ -339,10 +372,11 @@ function Run-Native($exe, $argLine, $stdinFile, $timeoutSec) {
     return @{ Code = $(if ($timedOut) { 124 } else { $proc.ExitCode }); Out = $o; Err = $e }
 }
 
-# ته‌ِ یک فایلِ متنی (آخرین $n خط) یا '' اگر نیست.
+# ته‌ِ یک فایلِ متنی (آخرین $n خط) یا '' اگر نیست. «-Encoding UTF8» صریح است: بدونِ آن Get-Content ِ ویندوز فایلِ بی‌BOM را ANSI می‌خواند و فارسیِ لاگ
+# «Ø³Ø±ÙˆØ±...» می‌شد (دیده‌شده در diag-*.json ِ سرور)؛ با BOM یا بی‌BOM هر دو درست خوانده می‌شود.
 function Tail-File($path, $n) {
     if (-not (Test-Path -LiteralPath $path)) { return '' }
-    try { return ((Get-Content -LiteralPath $path -Tail $n -ErrorAction Stop) -join "`n") } catch { return '' }
+    try { return ((Get-Content -LiteralPath $path -Tail $n -Encoding UTF8 -ErrorAction Stop) -join "`n") } catch { return '' }
 }
 
 # متنِ ساده را برای گذاشتن در HTML امن می‌کند (& < > ← نهادِ HTML).

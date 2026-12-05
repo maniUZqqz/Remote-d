@@ -5,7 +5,8 @@
 آرگومان‌ها: <هویت> <درخواست> [<IPِ مبدأ>]. هویت یکی از این‌هاست:
   شناسهٔ دعوت (invites.json؛ فیلدِ kind = pc | ctl):
     kind=pc  (فایلِ راه‌اندازیِ کامپیوتر، تا پایانِ مهلتِ دعوت):
-      enroll        stdin {"computer","user","tunnel_pubkey","host_key","windows"} -> {"name","port",...,"admin_pubkey","ctl_pubkeys","rd"}
+      enroll        stdin {"computer","user","tunnel_pubkey","host_key","windows"} -> {"name","port",...,"admin_pubkey","ctl_pubkeys","rd","replaced",...}
+                    (ثبتِ دوباره با همان کلیدِ میزبان: خطِ قدیمیِ تونل جایگزین و نشستِ قدیمی بسته می‌شود؛ replaced=true به کامپیوتر می‌گوید)
       check         stdin {"name"} -> آیا مدیر از راهِ تونلِ آن کامپیوتر می‌تواند وارد شود؟ {"ok","message"}
       openssh-zip   بستهٔ OpenSSH ِ ویندوز؛   rustdesk-exe  کلاینتِ RustDesk (آینهٔ سنجاق‌شده)
       gui           stdin {"name","host_key","rd_id","rd_password","rd_version"} -> ثبتِ شناسه/رمزِ RustDesk؛ {"ok","online"}
@@ -20,6 +21,9 @@
                     (کلیدهای کنترلر همین‌جا به کامپیوترهای آفلاین می‌رسد؛ IP ِ عوض‌شونده در حالتِ مستقیم خودکار به‌روز می‌شود؛
                      direct_allow = IP ِ رایانه‌های مالک که عاملِ کامپیوترِ «IP ثابت» در فایروالِ مسیرِ مستقیم مجازشان می‌کند)
       diag / probe / gui / direct / check / openssh-zip / rustdesk-exe  مثلِ بالا (بی‌نیاز از host_key؛ هویت = کلید)
+      agent-info    {"ok","version","sha256","size","setup_sha256"}: نسخهٔ تازهٔ عامل که سرور دارد (v2.2: به‌روزرسانیِ خودکارِ عامل)
+      agent-ps1     متنِ دقیقِ agent.ps1 ِ نسخهٔ تازه (BOM + CRLF) روی stdout؛ کامپیوتر با SHA-256 ِ agent-info می‌سنجد، با «selfcheck» می‌آزماید و جایگزین می‌کند
+      setup-bat     PC-Remote-Setup.bat بدونِ کلیدِ دعوت (برای نسخهٔ روی دسکتاپِ عمومیِ کامپیوتر)
 «کامپیوترِ ثبت‌شده را فقط خودش (همان کلیدِ میزبان) می‌تواند دوباره ثبت کند»: روی کانالِ دعوت gui/direct هم کلیدِ میزبان را می‌خواهند.
 هیچ‌چیزِ NMarketing را لمس نمی‌کند.
 """
@@ -71,6 +75,12 @@ def stream_file(path):
         fail("this file is not available on the server")
 
 
+def stream_bytes(data):
+    """بایت‌های داده‌شده را روی stdout می‌ریزد (فایلی که سرور همان لحظه می‌سازد: agent.ps1 / PC-Remote-Setup.bat)."""
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
 def touch(node, client_ip):
     """زمانِ آخرین تماس و IPِ عمومیِ کامپیوتر (آنچه سرور دیده) را در رکورد می‌گذارد؛ ذخیره نمی‌کند (صدا زننده زیرِ قفل ذخیره می‌کند).
     برمی‌گرداند True اگر IP ِ عمومی نسبت به قبل عوض شده باشد."""
@@ -100,7 +110,9 @@ def verified_node(d):
 
 def enroll(client_ip):
     """ثبتِ کامپیوتر: کلیدِ تونلش در pcremote (فقط پورتِ خودش)، همان کلید به‌عنوان «کانالِ کامپیوتر» در pcenroll، کلیدِ میزبانش در
-    pc_known_hosts، رکورد در nodes/. در پاسخ: پورت، کلیدِ مدیر، کلیدهای کنترلرها (تا روی کامپیوتر مجاز شوند) و تنظیماتِ RustDesk."""
+    pc_known_hosts، رکورد در nodes/. در پاسخ: پورت، کلیدِ مدیر، کلیدهای کنترلرها (تا روی کامپیوتر مجاز شوند) و تنظیماتِ RustDesk.
+    ثبتِ دوباره با همان کلیدِ میزبان (v2.2): خطِ قدیمیِ تونل (حتی ثبتِ دستی) جایگزین می‌شود، نشستِ قدیمی بسته می‌شود و در پاسخ `replaced: true`
+    (+ `replaced_key`، `old_key_lines`، `previous` = زمانِ ثبتِ اول) می‌آید تا برنامهٔ Setup به کاربر بگوید."""
     d = stdin_json()
     name = L.slug(d.get("computer"))
     user = str(d.get("user") or "").strip()
@@ -117,29 +129,48 @@ def enroll(client_ip):
             # یک کامپیوترِ ثبت‌شده فقط با «خودش» (همان کلیدِ میزبانِ sshd) جایگزین می‌شود: فایلِ کپی‌شده جایش را نمی‌گیرد
             fail("a computer named '%s' is already registered (with another host key). If this is a reinstall, the "
                  "administrator first runs:  pc remove %s" % (name, name))
+        existed = bool(node.get("host_key"))
         port = node.get("port")
         if not port:
             used = {n.get("port") for n in L.nodes()}
             port = L.PORT_BASE + 1
             while port in used:
                 port += 1
+        # ثبتِ دوباره روی کامپیوترِ ثبت‌شده (نصبِ دوباره بعد از `remove` روی خودِ کامپیوتر، یا ثبتِ دستیِ قبلی با همان کلیدِ میزبان): خطِ قدیمیِ تونلِ
+        # همین کامپیوتر — چه با برچسبِ « pc:NAME» چه (ثبتِ دستی) فقط با permitlisten ِ همین پورت — پاک می‌شود و یک خطِ تازه جایش می‌آید؛ هرگز دو خط نمی‌ماند
         marker = " pc:%s" % name
-        lines = [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)]
+        want = 'permitlisten="127.0.0.1:%d"' % port
+        old_lines = L.read_lines(L.TUNNEL_KEYS)
+        dropped = [ln for ln in old_lines if ln.rstrip().endswith(marker) or want in ln]
+        lines = [ln for ln in old_lines if ln not in dropped]
         lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
         L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
+        key_changed = any(("%s %s" % (tunnel.group(1), tunnel.group(2))) not in ln for ln in dropped)
         L.set_node_key(name, "%s %s" % (tunnel.group(1), tunnel.group(2)))     # از این پس خودِ کامپیوتر هم می‌تواند گزارش بدهد
         L.pin_host("127.0.0.1", port, host_line)                          # کلیدِ میزبانِ خودِ کامپیوتر: سنجاق، هرگز accept-new
+        replaced = bool(existed or dropped)
+        previous = node.get("first_enrolled_at") or node.get("enrolled_at") or ""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
         node.update({"name": name, "port": port, "user": user, "host_key": host_line, "computer": str(d.get("computer") or "")[:60],
-                     "windows": str(d.get("windows") or "")[:120], "enrolled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                     "invite": sys.argv[1]})
+                     "windows": str(d.get("windows") or "")[:120], "enrolled_at": now, "invite": sys.argv[1],
+                     "first_enrolled_at": previous or now})
+        if replaced:
+            hist = node.setdefault("enroll_history", [])
+            hist.append({"at": now, "invite": sys.argv[1], "old_key_lines_replaced": len(dropped), "key_changed": key_changed})
+            del hist[:-5]
         touch(node, client_ip)
         L.node_save(node)
+    if key_changed or (existed and not dropped):
+        # کلیدِ تونل عوض شد (یا خطِ قدیمی اصلاً پیدا نشد): نشستِ ssh ِ کلیدِ قدیمی ممکن است هنوز پورت را نگه داشته باشد؛ ببندش تا تونلِ تازه با کلیدِ تازه
+        # بتواند آن را بگیرد (کامپیوتر خودش دوباره وصل می‌شود). اگر کلید همان است (اجرای دوبارهٔ Setup/upgrade) نشستِ زنده دست نمی‌خورد.
+        L.kill_tunnel(port)
     L.sync_ctl_keys()                                                  # پورتِ تازه به permitopen ِ کنترلرها اضافه شود
     with open(L.ADMIN + ".pub", encoding="utf-8") as fh:
         admin = fh.read().split()
     print(json.dumps({"ok": True, "name": name, "port": port, "host": L.PUBLIC_HOST, "ssh_port": L.SSH_PORT,
                       "tunnel_user": L.TUNNEL_USER, "admin_pubkey": "%s %s" % (admin[0], admin[1]),
-                      "ctl_pubkeys": L.ctl_pubkey_lines(), "rd": L.server_info(), "client_ip": node.get("last_ip", "")}))
+                      "ctl_pubkeys": L.ctl_pubkey_lines(), "rd": L.server_info(), "client_ip": node.get("last_ip", ""),
+                      "replaced": replaced, "replaced_key": bool(replaced and key_changed), "old_key_lines": len(dropped), "previous": previous}))
 
 
 def check(client_ip):
@@ -267,6 +298,10 @@ def health(client_ip):
     rid = (node.get("rd") or {}).get("id") or ""
     online = L.rd_online([rid]).get(rid) if rid else None
     tunnel = L.up(node["port"])
+    try:
+        ai = L.agent_info()
+    except (OSError, ValueError, KeyError):                # ساختنِ نسخهٔ عامل هرگز نباید گزارشِ سلامت را بشکند (کامپیوتر فقط به‌روزرسانی نمی‌گیرد)
+        ai = {"sha256": "", "size": 0}
 
     def put(n):
         """گزارشِ سلامتِ عامل را زیرِ قفل در رکورد می‌گذارد (و می‌گوید IP ِ مبدأ عوض شده یا نه)."""
@@ -274,6 +309,9 @@ def health(client_ip):
         h["at"] = L.now_str()
         h["at_epoch"] = time.time()
         n["health"] = h
+        au = n.get("agent_update")
+        if au and au.get("to") == L.AGENT_VERSION and h.get("version") == L.AGENT_VERSION and not au.get("confirmed_at"):
+            au["confirmed_at"] = h["at"]                               # عاملِ تازه برای اولین بار با نسخهٔ تازه گزارش داد: به‌روزرسانی تأیید شد
         dr = n.get("direct")
         if changed and dr and dr.get("set_by") == "computer" and n.get("last_ip") and dr.get("host") != n["last_ip"]:
             L.unpin_host(dr["host"], dr["port"])                       # IP ِ عوض‌شونده: مسیرِ مستقیم همراهِ IP ِ تازه می‌آید
@@ -285,7 +323,8 @@ def health(client_ip):
     print(json.dumps({"ok": True, "server_time": int(time.time()), "tunnel_up": tunnel, "rd_online": online,
                       "ctl_pubkeys": L.ctl_pubkey_lines(include_selftest=node["name"].startswith("pcr-selftest")),
                       "direct_allow": L.direct_allow_ips(include_selftest=node["name"].startswith("pcr-selftest")),
-                      "client_ip": client_ip, "agent_latest": L.AGENT_VERSION, "direct": n2.get("direct") if n2 else None,
+                      "client_ip": client_ip, "agent_latest": L.AGENT_VERSION, "agent_sha256": ai["sha256"], "agent_size": ai["size"],
+                      "direct": n2.get("direct") if n2 else None,
                       "rd": {"host": L.RD_HOST, "port": L.RD_PORT, "relay": L.RD_RELAY_PORT, "key": L.rd_key()}}))
 
 
@@ -367,8 +406,26 @@ def enroll_ctl(client_ip):
     print(json.dumps({"ok": True, "id": cid, "server": L.server_info()}))
 
 
+def agent_info(client_ip):
+    """نسخهٔ تازهٔ عاملِ سرور: {"ok","version","sha256","size","setup_sha256"} (فقط کانالِ کامپیوتر)."""
+    d = L.agent_info()
+    d["ok"] = True
+    print(json.dumps(d))
+
+
+def agent_ps1(client_ip):
+    """متنِ دقیقِ agent.ps1 ِ نسخهٔ تازه (BOM + CRLF) را روی stdout می‌ریزد؛ کامپیوتر آن را با SHA-256 ِ agent_info می‌سنجد."""
+    stream_bytes(L.agent_ps1_bytes())
+
+
+def setup_bat(client_ip):
+    """PC-Remote-Setup.bat ِ نسخهٔ تازه بدونِ کلیدِ دعوت را روی stdout می‌ریزد (برای تازه‌کردنِ نسخهٔ پوشهٔ دسکتاپِ عمومی)."""
+    stream_bytes(L.setup_bat_bytes())
+
+
 PC_REQUESTS = {"enroll": enroll, "check": check, "gui": gui, "direct": direct, "probe": probe, "diag": diag, "ping": ping}
-NODE_REQUESTS = {"health": health, "check": check, "gui": gui, "direct": direct, "probe": probe, "diag": diag, "ping": ping}
+NODE_REQUESTS = {"health": health, "check": check, "gui": gui, "direct": direct, "probe": probe, "diag": diag, "ping": ping,
+                 "agent-info": agent_info, "agent-ps1": agent_ps1, "setup-bat": setup_bat}
 CTL_REQUESTS = {"enroll-ctl": enroll_ctl}
 
 

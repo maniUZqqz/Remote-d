@@ -127,16 +127,45 @@ def read_json(path, default):
 
 
 def write_atomic(path, text, mode=0o600, owner=None):
-    """متن را «اتمی» می‌نویسد (فایلِ موقت + rename) با مجوز و مالکِ دلخواه. پوشه را اگر نبود می‌سازد."""
+    """متن را «اتمی» می‌نویسد (فایلِ موقت + rename) با مجوز و مالکِ دلخواه. پوشه را اگر نبود می‌سازد.
+    اگر نوشتن/تغییرِ مالک/rename در میانه شکست بخورد (یا فرایند با استثنا قطع شود) فایلِ موقت پاک می‌شود و در پوشه نمی‌ماند
+    (v2.2: بازمانده‌های `.tmp-*` در /var/lib/pcctl/.ssh دیده شده بود)؛ و استثنا دوباره پرتاب می‌شود."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
-    os.chmod(tmp, mode)
-    if owner:
-        pw = pwd.getpwnam(owner)
-        os.chown(tmp, pw.pw_uid, pw.pw_gid)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        if owner:
+            pw = pwd.getpwnam(owner)
+            os.chown(tmp, pw.pw_uid, pw.pw_gid)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sweep_tmp(directory, older_than=3600):
+    """فایل‌های `.tmp-*` ِ بازمانده از یک نوشتنِ قطع‌شده (که `write_atomic` نتوانست پاکشان کند، مثلاً kill -9) را که دست‌کم `older_than`
+    ثانیه قدمت دارند از **همین پوشه** (بدونِ زیرپوشه) پاک می‌کند؛ تعدادِ پاک‌شده را می‌دهد. فقط نامِ دقیقِ `.tmp-*` و فقط فایلِ معمولی."""
+    gone = 0
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    cut = time.time() - older_than
+    for f in names:
+        p = os.path.join(directory, f)
+        try:
+            if f.startswith(".tmp-") and os.path.isfile(p) and not os.path.islink(p) and os.path.getmtime(p) < cut:
+                os.remove(p)
+                gone += 1
+        except OSError:
+            pass
+    return gone
 
 
 def read_lines(path):
@@ -252,6 +281,51 @@ def up(port):
     return bool(banner("127.0.0.1", port, 3))
 
 
+def _tunnel_uid():
+    """شناسهٔ عددیِ کاربرِ تونل (pcremote؛ در جعبهٔ آزمایش pcrt-tun) یا None اگر نیست."""
+    try:
+        return pwd.getpwnam(TUNNEL_USER).pw_uid
+    except KeyError:
+        return None
+
+
+def _is_tunnel_session(pid):
+    """آیا این pid یک نشستِ sshd از **کاربرِ تونل** است؟ (comm با «sshd» شروع شود و uid ِ واقعیِ پردازه همان کاربرِ تونل باشد)
+    فقط این‌ها هرگز کشته می‌شوند؛ هیچ پردازهٔ دیگری (حتی اگر روی همان پورت بنشیند) دست نمی‌خورد."""
+    try:
+        with open("/proc/%d/comm" % pid, encoding="utf-8") as fh:
+            comm = fh.read().strip()
+        uid = None
+        with open("/proc/%d/status" % pid, encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("Uid:"):
+                    uid = int(ln.split()[1])
+                    break
+    except (OSError, ValueError):
+        return False
+    want = _tunnel_uid()
+    return comm.startswith("sshd") and want is not None and uid == want
+
+
+def tunnel_listener_pids(port):
+    """pid ِ نشست‌های sshd ِ کاربرِ تونل که روی 127.0.0.1:port «گوش می‌دهند» (یعنی -R ِ یک کامپیوتر را نگه داشته‌اند)؛ فهرستِ مرتب (ممکن است خالی باشد)."""
+    r = subprocess.run(["ss", "-ltnpH", "sport = :%d" % int(port)], capture_output=True, text=True)
+    return sorted({int(p) for p in re.findall(r"pid=(\d+)", r.stdout) if _is_tunnel_session(int(p))})
+
+
+def kill_tunnel(port):
+    """نشستِ sshd ِ تونلِ همین پورت را (آن که روی 127.0.0.1:port گوش می‌دهد و از کاربرِ تونل است) با SIGTERM می‌بندد؛ تونلِ کامپیوترهای
+    دیگر و هر پردازهٔ غیرِ sshd دست نمی‌خورد. تعدادِ نشست‌های بسته‌شده را برمی‌گرداند. کامپیوتر خودش دوباره وصل می‌شود."""
+    n = 0
+    for pid in tunnel_listener_pids(port):
+        try:
+            os.kill(pid, 15)
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
 def direct_up(n, timeout=3):
     """آیا مسیرِ مستقیمِ (IP ثابتِ) کامپیوتر الان جواب می‌دهد؟ (n['direct'] = {host, port})"""
     d = n.get("direct") or {}
@@ -259,9 +333,10 @@ def direct_up(n, timeout=3):
 
 
 def ssh_opts(port, known=None):
-    """گزینه‌های مشترکِ ssh از سرور به کامپیوتر: کلیدِ مدیر، فقط کلید، کلیدِ میزبانِ سنجاق‌شده (هرگز accept-new)."""
+    """گزینه‌های مشترکِ ssh از سرور به کامپیوتر: کلیدِ مدیر، فقط کلید، کلیدِ میزبانِ سنجاق‌شده (هرگز accept-new).
+    ServerAliveInterval=30 با ServerAliveCountMax=10 (۵ دقیقه): خطِ پرتلفاتِ خانگی (≈۳۵٪ گمشدنِ بسته) نشستِ زنده را به‌خاطرِ چند بستهٔ گم‌شده قطع نکند."""
     return ["-p", str(port), "-i", ADMIN, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes",
-            "-o", "UserKnownHostsFile=" + (known or KNOWN), "-o", "ServerAliveInterval=30"]
+            "-o", "UserKnownHostsFile=" + (known or KNOWN), "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10"]
 
 
 def routes(n):
@@ -301,13 +376,15 @@ def ps_encoded(script):
     return "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + b
 
 
-def ssh_run(n, command, timeout=120, via=None):
-    """یک فرمان را روی کامپیوتر اجرا می‌کند (مسیرِ اول از routes، یا via=(label,host,port)). برمی‌گرداند (کدِ خروج, خروجی)."""
+def ssh_run(n, command, timeout=120, via=None, stdin=None):
+    """یک فرمان را روی کامپیوتر اجرا می‌کند (مسیرِ اول از routes، یا via=(label,host,port)). stdin (بایت) اگر داده شود به ورودیِ فرمان می‌رود
+    (فرستادنِ فایل بی‌نیاز از sftp). برمی‌گرداند (کدِ خروج, خروجی)."""
     r = [via] if via else routes(n)
     if not r:
         return 255, "no route to %s (tunnel down, no reachable direct address)" % n["name"]
     _, host, port = r[0]
-    p = subprocess.run(["ssh"] + ssh_opts(port) + ["-l", n["user"], host, command], capture_output=True, timeout=timeout)
+    kw = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    p = subprocess.run(["ssh"] + ssh_opts(port) + ["-l", n["user"], host, command], capture_output=True, timeout=timeout, **kw)
     return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
 
 
@@ -462,6 +539,20 @@ def health_text(n):
 SEV_ORDER = {"error": 0, "warn": 1, "info": 2}
 
 
+def offline_phrase(n):
+    """جملهٔ «چرا/از کی آفلاین است» برای `pc list` و `pc doctor`. «since» در status فقط لحظه‌ای است که نگهبان (pc-watch) برای اولین بار آن را پایین دید؛
+    اگر هیچ‌وقت بالا دیده نشده (status.last_up و گزارشِ سلامت نیست) نباید «از آن ساعت آفلاین است» گفت؛ آن‌وقت صریح می‌گوید «هیچ‌وقت آنلاین دیده نشده»."""
+    st = n.get("status") or {}
+    seen = n.get("last_seen") or "-"
+    ip = n.get("last_ip") or "-"
+    if st.get("last_up"):
+        return "offline since %s (last seen up %s); last contact %s; last address %s" % (st.get("since") or "?", st["last_up"], seen, ip)
+    if n.get("health") or n.get("last_seen"):
+        return ("never seen online by the watcher (it first looked at %s); last contact with the server %s; last address %s"
+                % (st.get("since") or "?", seen, ip))
+    return "never seen online since it was registered (the watcher first looked at %s); no contact with the server yet" % (st.get("since") or "?")
+
+
 def finding(code, detail="", **extra):
     """یک «یافته» برای diagnose: ورودیِ فهرستِ خطا + detail (متنِ واقعیِ این مورد) + هر چیزِ اضافه."""
     e = catalog_entry(code)
@@ -485,8 +576,7 @@ def diagnose(n, probe=True):
         if reporting:
             f.append(finding("PCR-E202", "the last report came %d s ago, the tunnel is down%s" % (age, (" since " + st["since"]) if st.get("since") and not st.get("tunnel_up") else "")))
         else:
-            since = st.get("since") if st.get("tunnel_up") is False else ""
-            f.append(finding("PCR-E201", "offline%s; last seen %s; last address %s" % ((" since " + since) if since else "", n.get("last_seen", "-"), n.get("last_ip", "-"))))
+            f.append(finding("PCR-E201", offline_phrase(n)))
     elif (h.get("checks") or {}).get("admin_login", {}).get("ok") is False:
         f.append(finding("PCR-E203", (h["checks"]["admin_login"].get("detail") or "")))
     rd = n.get("rd") or {}
@@ -500,7 +590,20 @@ def diagnose(n, probe=True):
         if online is False:
             f.append(finding("PCR-E204", "RustDesk ID %s is not online in hbbs" % rd["id"]))
     if h and h.get("version") and _vkey(h["version"]) < _vkey(AGENT_VERSION):
-        f.append(finding("PCR-E207", "agent %s, current is %s" % (h["version"], AGENT_VERSION)))
+        au = n.get("agent_update") or {}
+        tail = ""
+        if au.get("to") == AGENT_VERSION:
+            tail = "; last automatic update attempt %s: %s%s (%d failed attempt(s))" % (au.get("at", "?"), "sent" if au.get("ok") else "FAILED",
+                                                                                         (" - " + au["msg"]) if au.get("msg") and not au.get("ok") else "", int(au.get("attempts", 0)))
+        f.append(finding("PCR-E207", "agent %s, current is %s%s" % (h["version"], AGENT_VERSION, tail)))
+    sc = st.get("stuck_cleared_at")
+    if sc:
+        try:
+            if time.time() - time.mktime(time.strptime(sc, "%Y-%m-%d %H:%M:%S")) < 86400:
+                f.append(finding("PCR-E210", "a stuck tunnel session was closed by the server at %s (%d time(s) in all); the computer reconnected by itself"
+                                 % (sc, int(st.get("stuck_cleared_n", 1)))))
+        except ValueError:
+            pass
     skew = h.get("clock_skew_s")
     if isinstance(skew, (int, float)) and abs(skew) > 300:
         f.append(finding("PCR-E205", "the clock differs by %d s" % skew))
@@ -646,6 +749,185 @@ def direct_allow_ips(max_age_days=30, limit=10, include_selftest=False):
         if valid_ip(ip) and seen >= cut and ip not in out:
             out.append(ip)
     return out[:limit]
+
+
+# ---------------------------------------------------------------- قالب‌ها و «عامل» (به‌روزرسانیِ خودکار، v2.2) ---------------------
+def known_hosts_line():
+    """خطِ known_hosts ِ خودِ این سرور (برای فایل‌های راه‌اندازی/کنترلر/عامل)."""
+    with open(HOST_KEY, encoding="utf-8") as fh:
+        hk = fh.read().split()
+    return "%s %s %s" % (known_host_pattern(PUBLIC_HOST, SSH_PORT), hk[0], hk[1])
+
+
+def render_template(kind, enroll_b64, expires_text):
+    """قالبِ Setup (kind=pc) یا Controller (kind=ctl) را مثلِ `pc invite` پر می‌کند: کدِ مشترک + فهرستِ خطاها + مقدارهای نصب. کلیدِ دعوت
+    (enroll_b64) و متنِ انقضا را از فراخوان می‌گیرد؛ برای «عامل» خالی است. خروجی: متن با CRLF. هیچ فایلی نمی‌نویسد."""
+    with open(CTL_TEMPLATE if kind == "ctl" else TEMPLATE, encoding="utf-8") as fh:
+        t = fh.read()
+    with open(COMMON_PS, encoding="utf-8") as fh:                       # کدِ مشترکِ هر دو قالب (خطاها، لاگ، تلاشِ دوباره، پنجرهٔ فارسی)
+        t = t.replace("@@COMMON_PS@@", fh.read())
+    with open(ERRORS_JSON, encoding="utf-8") as fh:                     # فهرستِ خطاهای فارسی داخلِ خودِ فایل است (آفلاین هم کار کند)
+        t = t.replace("@@ERRORS_JSON@@", json.dumps(json.load(fh), ensure_ascii=False, separators=(",", ":")))
+    subs = {"@@HOST@@": PUBLIC_HOST, "@@SSH_PORT@@": str(SSH_PORT), "@@KNOWN_HOSTS@@": known_hosts_line(),
+            "@@AGENT_VERSION@@": AGENT_VERSION, "@@OPENSSH_ZIP_URL@@": OPENSSH_ZIP_URL,
+            "@@ENROLL_KEY_B64@@": enroll_b64, "@@ZIP_SHA256@@": ZIP_SHA256, "@@RD_HOST@@": RD_HOST,
+            "@@RD_PORT@@": str(RD_PORT), "@@RD_RELAY@@": str(RD_RELAY_PORT), "@@RD_KEY@@": rd_key(),
+            "@@RD_EXE@@": RD_CLIENT_EXE, "@@RD_SHA256@@": RD_CLIENT_SHA256, "@@RD_VERSION@@": RD_CLIENT_VERSION,
+            "@@ENROLL_USER@@": ENROLL_USER, "@@CTL_USER@@": CTL_USER, "@@EXPIRES@@": expires_text}
+    for k, v in subs.items():
+        t = t.replace(k, v)
+    return t.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+NO_INVITE_TEXT = "(this copy holds no invitation)"
+
+
+def setup_bat_bytes():
+    """فایلِ PC-Remote-Setup.bat «بدونِ کلیدِ دعوت» (همان که روی دسکتاپِ عمومیِ کامپیوتر برای پنل/تعمیر می‌ماند) به‌صورتِ بایت (UTF-8، CRLF)."""
+    return render_template("pc", "", NO_INVITE_TEXT).encode("utf-8")
+
+
+def agent_ps1_bytes():
+    """متنِ دقیقِ فایلِ agent.ps1 که روی کامپیوتر می‌نشیند: همان بخشِ PowerShell ِ Setup (پس از «#<PS1>»)، بدونِ کلیدِ دعوت، با سرآیندِ ورودیِ
+    خطِ فرمان، CRLF و **BOM ِ UTF-8** (PowerShell 5.1 بی‌BOM را ANSI می‌خواند). با `Install-Agent` ِ قالبِ Setup بایت‌به‌بایت هم‌خوان است؛
+    کامپیوتر نسخهٔ تازه را (SHA-256 + «selfcheck») با همین بایت‌ها می‌سنجد."""
+    t = render_template("pc", "", NO_INVITE_TEXT).replace("\r\n", "\n")
+    body = t[t.index("#<PS1>") + 6:]
+    body = re.sub(r"\$EnrollKeyB64 = '[^']*'", "$EnrollKeyB64 = ''", body)
+    header = ("# agent.ps1 - generated by PC-Remote-Setup.bat (PC Remote %s): the self-repair agent. Run by the SYSTEM task \\PCRemote\\PC Remote health.\n"
+              "if ($args.Count -gt 0) { $env:PCR_ARGS = ($args -join ' ') }\n$env:PCR_SELF = $PSCommandPath\n") % AGENT_VERSION
+    return b"\xef\xbb\xbf" + (header + body).replace("\n", "\r\n").encode("utf-8")
+
+
+def sha256_hex(data):
+    """SHA-256 ِ بایت‌ها به‌صورتِ حروفِ بزرگِ هگز (همان قالبی که Get-FileHash ِ ویندوز می‌دهد)."""
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest().upper()
+
+
+def agent_info():
+    """مشخصاتِ نسخهٔ تازهٔ عامل که سرور می‌دهد: {version, sha256, size, setup_sha256}. کامپیوتر با آن تصمیم می‌گیرد به‌روز شود یا نه."""
+    a = agent_ps1_bytes()
+    return {"version": AGENT_VERSION, "sha256": sha256_hex(a), "size": len(a), "setup_sha256": sha256_hex(setup_bat_bytes())}
+
+
+AGENT_REMOTE_DIR = "C:/ProgramData/PCRemote"
+
+
+def agent_swap_script(sha, version):
+    """اسکریپتِ PowerShell ِ «جایگزینیِ امنِ عامل» (از راهِ ssh، با دسترسیِ مدیر) برای `pc NAME update-agent`: فایلِ agent-new.ps1 که scp گذاشته را
+    با SHA-256 می‌سنجد، با `selfcheck` (بدونِ هیچ اثرِ جانبی) می‌آزماید که PowerShell ِ همان کامپیوتر آن را می‌خواند، نسخهٔ قبلی را به agent.prev.ps1 پشتیبان
+    می‌کند، جایگزین می‌کند و کارِ سلامت‌سنج را فوراً اجرا می‌کند. هر مرحله شکست بخورد، agent.ps1 دست‌نخورده می‌ماند و فایلِ جدید پاک می‌شود."""
+    return ("$ErrorActionPreference = 'Stop'\n"
+            "$d = Join-Path $env:ProgramData 'PCRemote'\n"
+            "$new = Join-Path $d 'agent-new.ps1'; $cur = Join-Path $d 'agent.ps1'\n"
+            "try {\n"
+            "  if (-not (Test-Path -LiteralPath $new)) { throw 'the new agent file did not arrive' }\n"
+            "  $h = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash\n"
+            "  if ($h -ne '%(sha)s') { throw ('SHA-256 does not match: ' + $h) }\n"
+            "  $o = (& (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $new selfcheck 2>&1 | Out-String)\n"
+            "  if ($o -notmatch 'PCR-SELFCHECK-OK %(ver)s') { throw ('selfcheck failed: ' + $o.Trim()) }\n"
+            "  if (Test-Path -LiteralPath $cur) { Copy-Item -LiteralPath $cur -Destination (Join-Path $d 'agent.prev.ps1') -Force }\n"
+            "  Move-Item -LiteralPath $new -Destination $cur -Force\n"
+            "  Start-ScheduledTask -TaskPath '\\PCRemote\\' -TaskName 'PC Remote health' -ErrorAction SilentlyContinue\n"
+            "  Write-Output 'pc-remote-agent-updated %(ver)s'\n"
+            "} catch { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue; Write-Output ('pc-remote-agent-update-failed ' + $_.Exception.Message); exit 1 }\n"
+            % {"sha": sha, "ver": version})
+
+
+def push_agent(n, timeout=300):
+    """عاملِ نسخهٔ تازه را از سرور روی کامپیوتر می‌گذارد (برای کامپیوترهایی که عاملِ قدیمی دارند و خودشان نمی‌توانند به‌روز شوند):
+    agent.ps1 را با scp به C:/ProgramData/PCRemote/agent-new.ps1 می‌فرستد (اگر scp نشد، از راهِ stdin و base64)، بعد `agent_swap_script` را اجرا می‌کند.
+    فقط همین یک فایل جایگزین می‌شود؛ Setup دوباره اجرا نمی‌شود و تونل/RustDesk/کلیدها دست نمی‌خورند. برمی‌گرداند (موفق؟, متن)."""
+    r = routes(n)
+    if not r:
+        return False, "no route (the tunnel is down)"
+    _label, host, port = r[0]
+    data = agent_ps1_bytes()
+    sha = sha256_hex(data)
+    dest = "%s/agent-new.ps1" % AGENT_REMOTE_DIR
+    td = tempfile.mkdtemp(prefix="pcr-agent-")
+    try:
+        src = os.path.join(td, "agent-new.ps1")
+        with open(src, "wb") as fh:
+            fh.write(data)
+        opts = [o if o != "-p" else "-P" for o in ssh_opts(port)]
+        try:
+            p = subprocess.run(["scp"] + opts + [src, "%s@%s:%s" % (n["user"], host, dest)], capture_output=True, timeout=timeout)
+            sent = p.returncode == 0
+            why = (p.stdout + p.stderr).decode("utf-8", "replace").strip()[-200:]
+        except (subprocess.TimeoutExpired, OSError) as e:
+            sent, why = False, str(e)
+        if not sent:                                                    # راهِ دوم: base64 روی stdin (بدونِ sftp)
+            import base64
+
+            script = ("$ErrorActionPreference='Stop'; $d = Join-Path $env:ProgramData 'PCRemote'; "
+                      "$b = [Console]::In.ReadToEnd(); [IO.File]::WriteAllBytes((Join-Path $d 'agent-new.ps1'), [Convert]::FromBase64String($b.Trim())); Write-Output 'pc-remote-agent-sent'")
+            try:
+                code, out = ssh_run(n, ps_encoded(script), timeout=timeout, stdin=base64.b64encode(data))
+            except (subprocess.TimeoutExpired, OSError) as e:
+                return False, "could not send the agent (scp: %s; stdin: %s)" % (why, e)
+            if code != 0 or "pc-remote-agent-sent" not in out:
+                return False, "could not send the agent (scp: %s; stdin: %s)" % (why, out.strip()[-160:])
+    finally:
+        import shutil
+
+        shutil.rmtree(td, ignore_errors=True)
+    try:
+        code, out = ssh_run(n, ps_encoded(agent_swap_script(sha, AGENT_VERSION)), timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, "the swap did not answer: %s" % e
+    ok = code == 0 and "pc-remote-agent-updated" in out
+    return ok, out.strip()[-300:]
+
+
+def record_agent_update(name, ok, text, manual=False):
+    """نتیجهٔ آخرین تلاشِ به‌روزرسانیِ عامل را زیرِ قفل در رکوردِ کامپیوتر می‌گذارد: {at, ts, from, to, ok, msg, attempts}. موفقیت ⇒ attempts=0؛ شکست ⇒ +۱
+    (pc-watch با فاصله‌های ۳۰ دقیقه، ۲، ۶ و ۲۴ ساعت تکرار می‌کند و بعد از ۴ شکست می‌ایستد؛ اجرای دستیِ `pc NAME update-agent` شمارنده را صفر می‌کند)."""
+    def put(n):
+        """رکوردِ تلاش را در n["agent_update"] می‌نویسد."""
+        au = n.get("agent_update") or {}
+        same = au.get("to") == AGENT_VERSION
+        attempts = 0 if (ok or manual) else int(au.get("attempts", 0)) + 1
+        pushes = (int(au.get("pushes", 0)) if same else 0) + (1 if ok else 0)
+        n["agent_update"] = {"at": now_str(), "ts": time.time(), "from": (n.get("health") or {}).get("version", ""), "to": AGENT_VERSION,
+                             "ok": bool(ok), "msg": (text or "")[:240], "attempts": attempts, "pushes": pushes, "manual": bool(manual)}
+    return node_patch(name, put)
+
+
+UPDATE_GAPS = (0, 1800, 7200, 21600)          # ثانیه: فاصلهٔ لازم پیش از تلاشِ بعدی بعد از ۰، ۱، ۲، ۳ شکست؛ بعد از ۴ شکست دیگر خودکار نه
+
+
+def want_agent_update(n, now=None):
+    """آیا pc-watch باید همین حالا عاملِ این کامپیوتر را به‌روز کند؟ شرط‌ها: گزارشِ سلامتِ تازه (≤۱۵ دقیقه) با نسخهٔ **قدیمی‌تر** از نسخهٔ سرور،
+    کلیدِ خاموشیِ `out/no-auto-update` (یا PCR_NO_AUTO_UPDATE=1) نباشد، فاصلهٔ لازم از تلاشِ قبلی گذشته باشد، و بعد از ۳ جایگزینیِ «موفق» که نسخه
+    عوض نشد یا ۴ شکست دیگر خودکار تلاش نشود. (داشتنِ مسیر را خودِ push می‌سنجد.) برمی‌گرداند (bool, دلیل)."""
+    now = now or time.time()
+    h = n.get("health") or {}
+    cur = h.get("version")
+    if not cur:
+        return False, "no health report (a version-1 setup has no agent to replace: run  pc NAME upgrade)"
+    if _vkey(cur) >= _vkey(AGENT_VERSION):
+        return False, "the agent is current"
+    if os.path.exists(os.path.join(OUT, "no-auto-update")) or os.environ.get("PCR_NO_AUTO_UPDATE") == "1":
+        return False, "automatic updates are switched off (out/no-auto-update)"
+    age = health_age(n)
+    if age is None or age > 900:
+        return False, "the last health report is older than 15 minutes"
+    au = n.get("agent_update") or {}
+    if au.get("to") == AGENT_VERSION and not au.get("ok"):
+        k = int(au.get("attempts", 0))
+        if k >= len(UPDATE_GAPS):
+            return False, "gave up after %d failed attempts (run  pc %s update-agent  by hand)" % (k, n.get("name"))
+        if now - float(au.get("ts", 0)) < UPDATE_GAPS[k]:
+            return False, "waiting before the next attempt"
+    elif au.get("to") == AGENT_VERSION and au.get("ok"):
+        if int(au.get("pushes", 1)) >= 3:
+            return False, "the agent was replaced %d times but still reports %s (run  pc %s update-agent  by hand and read its log)" % (au.get("pushes"), cur, n.get("name"))
+        if now - float(au.get("ts", 0)) < 1800:
+            return False, "updated a moment ago; waiting for the new agent's first report"
+    return True, "agent %s is older than %s" % (cur, AGENT_VERSION)
 
 
 # ---------------------------------------------------------------- RustDesk --------------------------------------------------

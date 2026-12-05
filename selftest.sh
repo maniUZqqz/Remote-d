@@ -1,8 +1,9 @@
 #!/bin/bash
-# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۱). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
+# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۲). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
 # یک «کامپیوترِ ساختگی» (یک sshd ِ موقت روی 127.0.0.1:2299 با tests/fakeps.sh) و یک «کنترلرِ ساختگی» می‌سازد و می‌آزماید:
 #   وضعیتِ سرورِ RustDesk ← دعوت ← ثبت ← تونل ← pc list/run ← RustDesk (ثبتِ شناسه، آنلاین بودن) ← حالتِ IP ثابت (مستقیم و بازگشت
 #   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← «کانالِ کامپیوتر» (گزارشِ سلامت، لاگ، پروب، ping؛ بعد از ابطالِ دعوت هم)
+#   ← بخشِ ۷c (v2.2): ثبتِ دوباره، فایل‌های عامل، تونلِ گیرکرده، به‌روزرسانیِ خودکارِ عامل، «از کی آفلاین»، نوشتنِ اتمی
 #   ← تشخیصِ فارسی (pc doctor)، pc-watch، فهرستِ خطاها ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
 # با متغیرهای PCR_* همان کد روی جعبهٔ آزمایش می‌دود (کاربران/پورت‌ها/پوشه‌های دیگر). کدِ خروج ۰ = همه درست.
 # نکتهٔ مهم دربارهٔ «ثبتِ شناسهٔ RustDesk»: hbbs هر شناسه را فقط حدودِ ۳۰ ثانیه «آنلاین» می‌داند (کلاینتِ واقعی هر چند ثانیه دوباره ثبت می‌کند).
@@ -18,7 +19,9 @@ PCBIN=$(readlink -f "$(command -v "$PC")")
 HERE=$(dirname "$(dirname "$PCBIN")")
 RDPROTO=$(dirname "$PCBIN")/rdproto.py
 T=${PCR_TEST_DIR:-/tmp/pct}; rm -rf "$T"; mkdir -p "$T"; chmod 700 "$T"
-PASS=0; FAIL=0; TUN=""; KA=""
+PASS=0; FAIL=0; TUN=""; KA=""; SILENT=""; STK=""
+export PCR_WATCH_ONLY=pcr-selftest   # v2.2: every pc-watch run of this test looks at the stand-in only (never at a real computer of the live server)
+export PCR_WATCH_NO_UPDATE=1       # v2.2: no test run of pc-watch may push an agent to a computer (the dedicated tests in 7c switch it on for the stand-in only)
 LEFT0=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)       # بقایای قدیمیِ آزمونِ زنده؛ این اجرا نباید چیزی به آن‌ها اضافه کند
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
@@ -28,6 +31,8 @@ pj() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }       
 # پاک‌سازیِ پایانیِ آزمون (روی هر خروج): تونلِ ساختگی، sshd ِ ساختگی و حلقهٔ نبضِ RustDesk را می‌بندد.
 # مهم: باید پیش از پاک‌کردنِ پوشهٔ $T اجرا شود (pid ِ sshd در $T/sshd.pid است)؛ وگرنه sshd ِ ساختگی روی ۲۲۹۹ می‌ماند و اجرای بعدی می‌شکند
 cleanup() {
+  [ -n "$SILENT" ] && kill "$SILENT" 2>/dev/null
+  [ -n "$STK" ] && kill "$STK" 2>/dev/null
   [ -n "$KA" ] && kill "$KA" 2>/dev/null
   [ -n "$TUN" ] && kill "$TUN" 2>/dev/null
   [ -f "$T/sshd.pid" ] && kill "$(cat "$T/sshd.pid")" 2>/dev/null
@@ -368,6 +373,236 @@ has "live-test-watch.sh: RustDesk appeared since the partial run => it ran the t
 before=$(wc -l < "$T/live.log"); bash "$HERE/bin/live-test-watch.sh"
 [ "$(wc -l < "$T/live.log")" = "$before" ] && ok "live-test-watch.sh: once done it does nothing more" || bad "live-test-watch.sh runs only once" ""
 unset PCR_LIVE_STANDIN PCR_LIVE_REMOTE_TMP PCR_PC PCR_LIVE_LOG PCR_LIVE_OUT PCR_LIVE_TARGET PCR_LIVE_MIN_GAP
+
+echo "=== 7c. v2.2: re-enrolment over an existing registration, the agent update path, the stuck tunnel, offline wording, atomic writes"
+has "enroll reply: a first registration says replaced=false" "$reply" '"replaced": false'
+PYDIR=$(dirname "$PCBIN")
+# ---- the agent files over the computer's own channel (pull path: the agent asks, checks SHA-256, runs selfcheck, swaps)
+out=$(echo '{}' | ssh "${N[@]}" "$U_ENR@$HOST" agent-info); has "node channel: agent-info (version, SHA-256, size)" "$out" '"sha256"'
+AV=$(echo "$out" | pj 'd["version"]'); ASHA=$(echo "$out" | pj 'd["sha256"]')
+ssh "${N[@]}" "$U_ENR@$HOST" agent-ps1 </dev/null > "$T/agent.ps1"
+[ "$(sha256sum "$T/agent.ps1" | cut -d' ' -f1 | tr a-f A-F)" = "$ASHA" ] && ok "node channel: agent-ps1 arrives byte for byte (SHA-256 = agent-info)" || bad "node channel: agent-ps1 SHA-256" "(announced $ASHA)"
+python3 - "$T/agent.ps1" "$AV" "$(sed -n 's/^AGENT_VERSION=//p' "$HERE/bin/pins.env")" <<'PYEOF' && ok "agent.ps1: UTF-8 BOM + CRLF, no invitation key, the announced version, selfcheck/self-update/tunnel-plan code inside" || bad "agent.ps1 content" ""
+import sys
+b = open(sys.argv[1], "rb").read(); ver = sys.argv[2]
+assert b[:3] == b"\xef\xbb\xbf", "BOM"
+t = b.decode("utf-8-sig")
+assert "\r\n" in t and "\n" not in t.replace("\r\n", ""), "CRLF only"
+assert "$EnrollKeyB64 = ''" in t, "the invitation key must be blank"
+assert "$AgentVersion = '%s'" % ver in t and ver == sys.argv[3], "version"
+for needle in ("function Update-Agent", "PCR-SELFCHECK-OK", "function Tunnel-Plan", "function Get-TunnelProcs", "function Test-TunnelCmdline"):
+    assert needle in t, needle
+for ph in ("@@HOST@@", "@@ENROLL_KEY_B64@@", "@@COMMON_PS@@", "@@ERRORS_JSON@@", "@@AGENT_VERSION@@", "@@RD_KEY@@"):
+    assert ph not in t, ph
+PYEOF
+ssh "${N[@]}" "$U_ENR@$HOST" setup-bat </dev/null > "$T/setup-copy.bat"
+python3 - "$T/setup-copy.bat" <<'PYEOF' && ok "setup-bat: the setup file for the desktop copy (starts as a .bat, holds #<PS1>, no invitation key)" || bad "setup-bat content" ""
+import sys
+t = open(sys.argv[1], "rb").read().decode("utf-8")
+assert t.startswith("@echo off") and "\n#<PS1>" in t.replace("\r\n", "\n") and "$EnrollKeyB64 = ''" in t and "@@HOST@@" not in t
+PYEOF
+out=$(ssh "${O[@]}" "$U_ENR@$HOST" agent-ps1 </dev/null); has "an invitation key cannot fetch the agent file (only the computer's own channel can)" "$out" '"ok": false'
+out=$(echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health); has "health reply: agent_sha256 is agent-info's" "$out" "$ASHA"
+
+# ---- re-enrolment: the same name + the same host key replaces the old tunnel key line (also a hand-made line without our marker), says so, closes the old session
+KEYB="$T/tunnel_key_b"; ssh-keygen -q -t ed25519 -N "" -f "$KEYB"
+# درخواستِ «enroll» (JSON) برای کامپیوترِ ساختگی با کلیدِ تونلِ $1 و کلیدِ میزبانِ $2 (نامِ کامپیوتر: PCR-SELFTEST)
+enrol_json() { python3 -c 'import json,sys; print(json.dumps({"computer": "PCR-SELFTEST", "user": "root", "windows": "test", "tunnel_pubkey": open(sys.argv[1]).read().strip(), "host_key": open(sys.argv[2]).read().strip()}))' "$1" "$2"; }
+TKEYS=/var/lib/$U_TUN/.ssh/authorized_keys
+out=$(enrol_json "$T/tunnel_key.pub" "$T/hostkey.pub" | ssh "${O[@]}" "$U_ENR@$HOST" enroll)
+has "re-enrolment (same name, same host key, same tunnel key): accepted, says replaced=true" "$out" '"replaced": true'
+has "...the key is the same: replaced_key=false" "$out" '"replaced_key": false'
+[ "$(grep -c "permitlisten=\"127.0.0.1:$PORT\"" "$TKEYS")" = 1 ] && ok "...exactly one tunnel line for the port (no duplicate)" || bad "re-enrolment left a duplicate tunnel line" "$(grep -c "127.0.0.1:$PORT" "$TKEYS")"
+kill -0 "$TUN" 2>/dev/null && ok "...the live tunnel session of the same key is not touched" || bad "re-enrolment with the same key closed the live session" ""
+python3 - "$PCBIN" <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+marker = " pc:pcr-selftest"
+L.write_lines(L.TUNNEL_KEYS, [ln.rstrip()[: -len(marker)] if ln.rstrip().endswith(marker) else ln for ln in L.read_lines(L.TUNNEL_KEYS)], owner=L.TUNNEL_USER)    # a registration made by hand: no marker, only the permitlisten of the port
+PYEOF
+out=$(enrol_json "$KEYB.pub" "$T/hostkey.pub" | ssh "${O[@]}" "$U_ENR@$HOST" enroll)
+has "re-enrolment over a HAND registration (no marker) with a NEW tunnel key: replaced, replaced_key=true" "$out" '"replaced_key": true'
+[ "$(grep -c "permitlisten=\"127.0.0.1:$PORT\"" "$TKEYS")" = 1 ] && ok "...the old line is gone, exactly one line for the port" || bad "the hand-made line was not replaced cleanly" ""
+has "...and the line holds the NEW key" "$(cat "$TKEYS")" "$(cut -d' ' -f2 "$KEYB.pub")"
+hasnt "...the OLD key is no longer accepted by the tunnel user" "$(cat "$TKEYS")" "$(cut -d' ' -f2 "$T/tunnel_key.pub")"
+sleep 2
+if kill -0 "$TUN" 2>/dev/null; then bad "the session of the OLD key is closed when its key is replaced (so the new key can take the port)" "(still running)"; else ok "the session of the OLD key is closed when its key is replaced (so the new key can take the port)"; fi; TUN=""
+out=$(enrol_json "$T/tunnel_key.pub" "$T/hostkey.pub" | ssh "${O[@]}" "$U_ENR@$HOST" enroll); has "back to the first key: accepted" "$out" '"replaced_key": true'
+ssh-keygen -q -t ed25519 -N "" -f "$T/hostkey3"
+out=$(enrol_json "$T/tunnel_key.pub" "$T/hostkey3.pub" | ssh "${O[@]}" "$U_ENR@$HOST" enroll); has "another host key is still refused (a copied file does not replace the computer)" "$out" "another host key"
+tunnel_up
+out=$(echo '{}' | ssh "${N[@]}" "$U_ENR@$HOST" ping); has "the computer's own channel works again with its key" "$out" '"server_time"'
+out=$($PC pcr-selftest run again); has "pc NAME run through the restored tunnel" "$out" "fake-ps: again"
+
+# ---- the stuck tunnel: the server's -R listener exists but the SSH banner never comes back (forwarded connections reset)
+out=$(PCR_STUCK_N=1 PCR_STUCK_GAP=0 python3 "$PYDIR/pc-watch"); hasnt "pc-watch: a HEALTHY tunnel is never closed (even with PCR_STUCK_N=1)" "$out" "stuck tunnel session closed"
+kill -0 "$TUN" 2>/dev/null && ok "...its session is still running" || bad "pc-watch closed a healthy tunnel" ""
+kill "$TUN"; wait "$TUN" 2>/dev/null; TUN=""; sleep 2
+python3 - 2395 <<'PYEOF' &
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8); s.settimeout(1)
+keep = []; end = time.time() + 180
+while time.time() < end:
+    try:
+        c, _a = s.accept(); keep.append(c)              # accepts and says nothing: no SSH banner, like a tunnel whose forwarded connections are reset
+    except OSError:
+        pass
+PYEOF
+SILENT=$!; sleep 1
+ssh -i "$T/tunnel_key" -p "$SSHP" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/known_hosts" -o ExitOnForwardFailure=yes -N -R "127.0.0.1:$PORT:127.0.0.1:2395" "$U_TUN@$HOST" 2>/dev/null &
+STK=$!; sleep 4
+out=$($PC list); has "a stuck tunnel looks DOWN to pc list (no banner) although the server holds the port" "$out" "tunnel down"
+out=$(PCR_STUCK_N=2 PCR_STUCK_GAP=0 python3 "$PYDIR/pc-watch"); hasnt "pc-watch: the first sighting of a stuck tunnel only counts" "$out" "stuck tunnel session closed"
+kill -0 "$STK" 2>/dev/null && ok "...nothing was closed yet" || bad "the stuck session was closed at the first sighting" ""
+out=$(PCR_STUCK_N=2 PCR_STUCK_GAP=0 python3 "$PYDIR/pc-watch"); has "pc-watch: the second sighting closes ONLY that stuck session" "$out" "stuck tunnel session closed: 1"
+sleep 2
+if kill -0 "$STK" 2>/dev/null; then bad "the stuck session is gone (the computer's ssh exits and reconnects by itself)" "(still running)"; else ok "the stuck session is gone (the computer's ssh exits and reconnects by itself)"; fi; STK=""
+kill "$SILENT" 2>/dev/null; SILENT=""
+has "pc list --json: status.stuck_cleared_at is recorded" "$($PC list --json)" '"stuck_cleared_at"'
+out=$($PC doctor pcr-selftest); has "pc doctor: PCR-E210 (the server closed a stuck session) is reported" "$out" "PCR-E210"
+python3 - "$PCBIN" <<'PYEOF' && ok "kill_tunnel: only sshd sessions of the tunnel user are ever closed (a plain process on a port is left alone)" || bad "kill_tunnel guard" ""
+import os, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+p = subprocess.Popen([sys.executable, "-c", "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', 2396)); s.listen(1); time.sleep(20)"])
+time.sleep(1)
+try:
+    assert L.tunnel_listener_pids(2396) == [], "a python listener is not a tunnel session"
+    assert L.kill_tunnel(2396) == 0
+    time.sleep(0.3)
+    assert p.poll() is None, "the plain process must be alive"
+finally:
+    p.kill(); p.wait()
+PYEOF
+tunnel_up
+out=$($PC pcr-selftest run restored); has "the tunnel is back for the next tests" "$out" "fake-ps: restored"
+
+# ---- the agent update path, push side: pc-watch (and pc NAME update-agent) replace only agent.ps1 on an online computer whose agent is older
+# رکوردِ «به‌روزرسانیِ عامل» ِ کامپیوترِ ساختگی را پاک می‌کند (هر آزمون از صفر شروع شود)
+reset_au() { python3 - "$PCBIN" <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+L.node_patch("pcr-selftest", lambda n: n.pop("agent_update", None))
+PYEOF
+}
+# یک فیلد (attempts / confirmed_at / ...) از رکوردِ agent_update ِ کامپیوترِ ساختگی را چاپ می‌کند
+au_field() { python3 - "$PCBIN" "$1" <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+print((L.node_load("pcr-selftest").get("agent_update") or {}).get(sys.argv[2], ""))
+PYEOF
+}
+# یک اجرای pc-watch که فقط برای کامپیوترِ ساختگی و همان‌جا (بدونِ یونیتِ systemd) به‌روزرسانیِ عامل را انجام می‌دهد
+UPD() { PCR_WATCH_NO_UPDATE=0 PCR_WATCH_INLINE=1 PCR_UPDATE_ONLY=pcr-selftest python3 "$PYDIR/pc-watch" "$@"; }
+reset_au; rm -f "$T/authkeys.fixes" "$T/authkeys.agent" "$T/authkeys.noscp" "$T/authkeys.failswap"
+echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+out=$(UPD); has "pc-watch: an ONLINE computer whose agent is older gets the new agent.ps1 (only that file)" "$out" "pcr-selftest agent update sent"
+cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...the file that reached the computer is byte for byte the agent the server renders (SHA-256 checked there)" || bad "the pushed agent differs from the rendered one" ""
+has "...the swap script ran on the computer (SHA-256, selfcheck, backup, swap)" "$(cat "$T/authkeys.fixes" 2>/dev/null)" "agent-update"
+has "pc list: shows the agent update (sent)" "$($PC list)" "agent update to $AV"
+n1=$(grep -c agent-update "$T/authkeys.fixes")
+out=$(UPD); hasnt "pc-watch: no second push right after (the new agent has not reported yet)" "$out" "agent update sent"
+[ "$(grep -c agent-update "$T/authkeys.fixes")" = "$n1" ] && ok "...the computer received it exactly once" || bad "the agent was pushed twice" ""
+echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+[ -n "$(au_field confirmed_at)" ] && ok "...the new agent's first report (with the new version) confirms the update in the record" || bad "the update was not confirmed" ""
+out=$(UPD); hasnt "pc-watch: an up-to-date agent is never pushed" "$out" "agent update"
+# the way the systemd unit pc-agent-update.service runs it (pc-watch --update)
+reset_au; rm -f "$T/authkeys.fixes"
+echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+out=$(PCR_WATCH_NO_UPDATE=0 python3 "$PYDIR/pc-watch" --update); has "pc-watch --update (what pc-agent-update.service runs): the old agent is replaced" "$out" "pcr-selftest agent update sent"
+reset_au; echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+out=$(PCR_WATCH_NO_UPDATE=0 PCR_UNIT_PREFIX=no-such- python3 "$PYDIR/pc-watch"); hasnt "pc-watch (status run): a slow update is never started inside the 2-minute status run when the unit is missing" "$out" "agent update sent"
+has "pc-watch (status run): ...it says that the unit could not be started" "$out" "could not be started"
+echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+# failure: recorded, a gap before the next try, doctor tells it; then the manual command works (here through the stdin fallback)
+reset_au; rm -f "$T/authkeys.fixes"
+echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+touch "$T/authkeys.failswap"
+out=$(UPD); has "a failing swap is reported by pc-watch" "$out" "pcr-selftest agent update FAILED"
+[ "$(au_field attempts)" = 1 ] && ok "...and recorded (attempts=1)" || bad "failed attempt not recorded" "($(au_field attempts))"
+out=$(UPD); hasnt "...and NOT retried at once (30 minute gap)" "$out" "agent update"
+has "pc doctor: the old agent is explained, with the failed automatic attempt" "$($PC doctor pcr-selftest)" "last automatic update attempt"
+rm -f "$T/authkeys.failswap"; touch "$T/authkeys.noscp"
+out=$($PC pcr-selftest update-agent); has "pc NAME update-agent: scp refused -> the file goes as base64 on stdin; updated" "$out" "updated"
+has "...the stand-in saw the stdin path and the swap" "$(cat "$T/authkeys.fixes")" "agent-send-stdin"
+cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...same bytes" || bad "stdin push differs" ""
+[ "$(au_field attempts)" = 0 ] && ok "...the manual run resets the attempt counter" || bad "attempt counter not reset" ""
+rm -f "$T/authkeys.noscp"
+reset_au; rm -f "$T/authkeys.fixes"
+echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+out=$(PCR_NO_AUTO_UPDATE=1 UPD); hasnt "the kill switch (PCR_NO_AUTO_UPDATE=1) stops automatic updates" "$out" "agent update"
+[ ! -s "$T/authkeys.fixes" ] && ok "...nothing was sent" || bad "kill switch ignored" ""
+echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.want_agent_update: version, report age, the out/no-auto-update file, the 30 min/2 h/6 h gaps, the 4-failure stop, the 3-pushes stop" || bad "want_agent_update rules" ""
+import os, sys, tempfile, time
+b = tempfile.mkdtemp(prefix="pcr-wau-")
+os.environ["PCR_BASE"] = b; os.makedirs(os.path.join(b, "out"))
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+V = L.AGENT_VERSION
+def node(ver="2.0.0", age=60, au=None):
+    n = {"name": "x", "health": {"version": ver, "at_epoch": time.time() - age}}
+    if au is not None:
+        n["agent_update"] = au
+    return n
+now = time.time()
+assert L.want_agent_update(node())[0], "older agent, fresh report"
+assert not L.want_agent_update(node(ver=V))[0], "current agent"
+assert not L.want_agent_update(node(ver="9.9.9"))[0], "never a downgrade"
+assert not L.want_agent_update(node(age=2000))[0], "stale report"
+assert not L.want_agent_update({"name": "x"})[0], "no health report at all"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 1, "ts": now - 60}))[0], "gap after 1 failure"
+assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 1, "ts": now - 2000}))[0], "30 min passed"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 2, "ts": now - 2000}))[0], "2 h gap after 2 failures"
+assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 3, "ts": now - 30000}))[0], "6 h passed"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 4, "ts": now - 900000}))[0], "gave up after 4 failures"
+assert not L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 1, "ts": now - 60}))[0], "just pushed"
+assert L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 1, "ts": now - 2000}))[0], "pushed 30 min ago and still old: once more"
+assert not L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 3, "ts": now - 90000}))[0], "pushed 3 times, still old: stop"
+assert L.want_agent_update(node(au={"to": "1.0.0", "ok": False, "attempts": 4, "ts": now}))[0], "an old record of another version does not block"
+open(os.path.join(b, "out", "no-auto-update"), "w").close()
+assert not L.want_agent_update(node())[0], "out/no-auto-update"
+PYEOF
+
+# ---- offline wording, atomic writes and the temp-file sweep
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.offline_phrase: never-seen computers are not described as «offline since» a time; the others are" || bad "offline_phrase" ""
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+never = L.offline_phrase({"name": "x", "status": {"since": "2026-12-03 10:48:32", "tunnel_up": False}})
+assert "never seen online" in never and "offline since" not in never, never
+never2 = L.offline_phrase({"name": "x", "status": {"since": "2026-12-03 10:48:32", "tunnel_up": False}, "last_seen": "2026-11-13 09:00:00", "last_ip": "1.2.3.4"})
+assert "never seen online by the watcher" in never2 and "2026-11-13 09:00:00" in never2, never2
+seen = L.offline_phrase({"name": "x", "status": {"since": "2026-12-05 08:00:00", "last_up": "2026-12-05 07:52:54", "tunnel_up": False}, "last_seen": "2026-12-05 08:25:31", "last_ip": "1.2.3.4"})
+assert seen.startswith("offline since 2026-12-05 08:00:00") and "2026-12-05 07:52:54" in seen, seen
+PYEOF
+python3 - "$PCBIN" <<'PYEOF' && ok "write_atomic leaves no .tmp-* file behind when it fails; sweep_tmp removes only old .tmp-* files" || bad "atomic write / sweep" ""
+import os, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+d = tempfile.mkdtemp(prefix="pcr-atomic-")
+try:
+    L.write_atomic(os.path.join(d, "f"), "x", owner="no-such-user-xyz")
+    raise SystemExit("must fail")
+except KeyError:
+    pass
+assert [f for f in os.listdir(d) if f.startswith(".tmp-")] == [], "the failed write left a temp file"
+L.write_atomic(os.path.join(d, "ok"), "fine"); assert open(os.path.join(d, "ok")).read() == "fine"
+old, new, keep = os.path.join(d, ".tmp-old"), os.path.join(d, ".tmp-new"), os.path.join(d, "keep.txt")
+for p in (old, new, keep):
+    open(p, "w").write("x")
+os.utime(old, (time.time() - 7200, time.time() - 7200)); os.utime(keep, (time.time() - 7200, time.time() - 7200))
+assert L.sweep_tmp(d, 3600) == 1
+assert not os.path.exists(old) and os.path.exists(new) and os.path.exists(keep)
+for f in os.listdir(d):
+    os.remove(os.path.join(d, f))
+os.rmdir(d)
+PYEOF
+grep -q "ClientAliveCountMax 10" "$HERE/install.sh" && ! grep -q "ClientAliveCountMax 3" "$HERE/install.sh" && ok "install.sh writes ClientAliveCountMax 10 for the tunnel user (lossy lines), not 3" || bad "install.sh ClientAliveCountMax" ""
+grep -q "ServerAliveInterval=20 -o ServerAliveCountMax=15" "$HERE/windows/PC-Remote-Setup.template.bat" && ok "tunnel.cmd tolerates a lossy line (ServerAliveInterval 20 x CountMax 15)" || bad "tunnel.cmd keep-alive" ""
 
 echo "=== 8. refusals"
 out=$(ssh "${O[@]}" "$U_ENR@$HOST" 'id; cat /etc/shadow'); has "invite key: any other request is refused" "$out" '"ok": false'

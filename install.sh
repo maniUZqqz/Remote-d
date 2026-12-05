@@ -7,8 +7,9 @@
 #   pcrd     : runs the RustDesk servers (pc-hbbs, pc-hbbr); data in /var/lib/pc-rustdesk (key + database, 700)
 #   /root/.ssh/pc_admin : the key `pc` logs in to the computers with; their host keys are pinned in /root/.ssh/pc_known_hosts
 # Undo: rm /etc/ssh/sshd_config.d/61-pc-remote.conf /etc/sudoers.d/pc-remote /usr/local/bin/pc; systemctl reload ssh;
-#       systemctl disable --now pc-hbbs pc-hbbr pc-live-test.timer; rm /etc/systemd/system/pc-{hbbs,hbbr}.service \
-#         /etc/systemd/system/pc-live-test.{service,timer}; ufw delete allow 21115:21117/tcp; ufw delete allow 21116/udp;
+#       systemctl disable --now pc-hbbs pc-hbbr pc-live-test.timer pc-watch.timer; rm /etc/systemd/system/pc-{hbbs,hbbr}.service \
+#         /etc/systemd/system/pc-live-test.{service,timer} /etc/systemd/system/pc-watch.{service,timer} /etc/systemd/system/pc-agent-update.service;
+#       ufw delete allow 21115:21117/tcp; ufw delete allow 21116/udp;
 #       userdel -r pcremote; userdel -r pcenroll; userdel -r pcctl; userdel pcrd   (the RustDesk data: rm -r /var/lib/pc-rustdesk)
 # Needs: root, openssh-server, python3, sudo, curl, unzip, systemd. The repository should be at /opt/pc-remote.
 # Every path/name below can be overridden with PCR_* variables: that is how tests/sandbox.sh installs a throw-away copy
@@ -64,6 +65,9 @@ install -d -m 700 "$(dirname "$ADMIN")"
 touch "$KNOWN" && chmod 600 "$KNOWN"
 
 # ---- sshd: users pcremote (tunnel), pcenroll (enrol), pcctl (controller: list + jump to the tunnel ports only)
+# v2.2: the tunnel users are on a LOSSY home line (~35% packet loss seen on the first real install): ClientAliveInterval 30 x ClientAliveCountMax 10
+# (5 minutes) so a few lost keep-alive packets do not drop a live session; the Windows tunnel (tunnel.cmd) uses ServerAliveInterval 20 x CountMax 15.
+# The value was 3 before; this script now writes 10 and keeps it (the live server already had 10 set by hand, so nothing is rewritten there).
 mkdir -p "$(dirname "$CONF")"
 cat > "$CONF.new" <<EOF
 # PC Remote (install.sh). Per-key options in the users' authorized_keys narrow it further.
@@ -79,7 +83,7 @@ Match User $U_TUN
     PermitTTY no
     GatewayPorts no
     ClientAliveInterval 30
-    ClientAliveCountMax 3
+    ClientAliveCountMax 10
     ForceCommand /bin/false
 Match User $U_ENR
     PasswordAuthentication no
@@ -109,6 +113,10 @@ if ! cmp -s "$CONF.new" "$CONF" 2>/dev/null; then
 else
   rm -f "$CONF.new"
 fi
+
+# ---- leftovers of interrupted atomic writes (".tmp-*" in the three .ssh folders, older than an hour; exact name pattern only) and of the old live tests
+for u in "$U_TUN" "$U_ENR" "$U_CTL"; do find "/var/lib/$u/.ssh" -maxdepth 1 -type f -name '.tmp-*' -mmin +60 -delete 2>/dev/null || true; done
+[ "$SANDBOX" = 1 ] || find /tmp -maxdepth 1 -type f -name 'pcr-live-test-*.bin' -mtime +1 -delete 2>/dev/null || true
 
 # ---- sudo: pcenroll -> pc-enroll, pcctl -> pc-ctl (nothing else)
 printf '%s ALL=(root) NOPASSWD: %s/bin/pc-enroll\n%s ALL=(root) NOPASSWD: %s/bin/pc-ctl\n' "$U_ENR" "$B" "$U_CTL" "$B" > "$SUDOERS.new"
@@ -152,7 +160,7 @@ fi
 # ---- the two-machine live test: a timer looks every 2 minutes whether the target computer is online and runs it once;
 #      pc-watch: another timer records since when each computer is online/offline (pc list / pc doctor / the controller show it)
 if [ "$SANDBOX" != 1 ]; then
-  for u in pc-live-test.service pc-live-test.timer pc-watch.service pc-watch.timer; do sed -e "s#@@BASE@@#$B#g" "$B/systemd/$u" > "$UNIT_DIR/$u"; done
+  for u in pc-live-test.service pc-live-test.timer pc-watch.service pc-watch.timer pc-agent-update.service; do sed -e "s#@@BASE@@#$B#g" "$B/systemd/$u" > "$UNIT_DIR/$u"; done
   systemctl daemon-reload
   systemctl enable --now pc-live-test.timer pc-watch.timer >/dev/null 2>&1 || true
 fi

@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
-"""pc-watch - نگهبانِ وضعیتِ کامپیوترها (systemd: pc-watch.timer، هر ۲ دقیقه؛ PC Remote نسخهٔ ۲.۱).
+"""pc-watch - نگهبانِ وضعیتِ کامپیوترها (systemd: pc-watch.timer، هر ۲ دقیقه؛ PC Remote نسخهٔ ۲.۲).
 
 هر بار: برای هر کامپیوترِ ثبت‌شده می‌بیند تونل (و RustDesk) بالاست یا نه و «از کی» را در nodes/NAME.json زیرِ status می‌گذارد:
-  status = {tunnel_up, since (آخرین تغییرِ وضع), last_up (آخرین بار که بالا بود), rd_online, rd_since, checked}
+  status = {tunnel_up, since (آخرین تغییرِ وضع), last_up (آخرین بار که بالا بود), rd_online, rd_since, checked, stuck_n, stuck_cleared_at ...}
 تا `pc list` / `pc doctor` / کنترلر بتوانند بگویند «از ساعتِ … آفلاین است». فقط وقتی چیزی عوض شده (یا هر ۳۰ دقیقه) می‌نویسد.
-گزارش‌های قدیمی‌تر از ۳۰ روز را هم از logs/ پاک می‌کند. به هیچ کامپیوتری وصل نمی‌شود و هیچ تنظیمی روی آن‌ها عوض نمی‌کند.
-خروجی: یک خط برای هر کامپیوتر (برای تست). کدِ خروج همیشه ۰.
+گزارش‌های قدیمی‌تر از ۳۰ روز و فایل‌های موقتِ `.tmp-*` ِ بازمانده (≥۱ ساعت) را هم پاک می‌کند.
+
+v2.2 — دو کارِ تازه (هر دو فقط روی کامپیوترِ خودش و فقط در حدِ لازم):
+  ۱) «تونلِ گیرکرده»: یک نشستِ sshd ِ کاربرِ تونل پورتِ -R را نگه داشته ولی بنرِ SSH از آن برنمی‌گردد (اتصال‌های عبوری reset می‌شوند)؛ بعد از
+     PCR_STUCK_N بار پیاپی (پیش‌فرض ۳ ≈ ۶ دقیقه) فقط همان نشست بسته می‌شود تا کامپیوتر دوباره وصل شود (حداکثر هر ۱۵ دقیقه یک بار برای هر کامپیوتر).
+  ۲) «به‌روزرسانیِ خودکارِ عاملِ قدیمی»: کامپیوترِ آنلاینی که گزارشش نسخهٔ عاملِ قدیمی‌تر از سرور را نشان می‌دهد با `pc NAME update-agent` (فقط agent.ps1،
+     با SHA-256 + selfcheck + پشتیبان) به‌روز می‌شود؛ فاصله‌ها ۰، ۳۰ دقیقه، ۲، ۶ ساعت و بعد از ۴ شکست می‌ایستد. خاموش کردن: `touch out/no-auto-update`
+     (یا PCR_NO_AUTO_UPDATE=1). برای آزمون: PCR_WATCH_NO_UPDATE=1 این بخش را اجرا نمی‌کند، PCR_UPDATE_ONLY=نام آن را به یک کامپیوتر محدود می‌کند،
+     PCR_WATCH_INLINE=1 به‌جای یونیتِ systemd همان‌جا اجرا می‌کند، PCR_WATCH_ONLY=نام کلِ نگهبان (وضع، تونلِ گیرکرده، به‌روزرسانی) را به یک کامپیوتر محدود می‌کند.
+هیچ تنظیمِ دیگری روی کامپیوترها عوض نمی‌شود. خروجی: یک خط برای هر کامپیوتر (برای تست). کدِ خروج همیشه ۰.
 """
 import os
+import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import pcrlib as L  # noqa: E402
 
+STUCK_N = int(os.environ.get("PCR_STUCK_N", "3"))                 # چند بررسیِ پیاپی «پورت هست ولی بنر نیست» تا نشستِ گیرکرده بسته شود
+STUCK_GAP = int(os.environ.get("PCR_STUCK_GAP", "900"))           # حداقل فاصلهٔ دو بستنِ نشست برای یک کامپیوتر (ثانیه)
 
-def watch_one(name, tunnel, direct, rd_state):
-    """وضعِ تازهٔ یک کامپیوتر را زیرِ قفل در رکورد می‌گذارد. برمی‌گرداند خلاصهٔ یک‌خطی."""
+
+def watch_one(name, tunnel, direct, rd_state, listener=False, port=None):
+    """وضعِ تازهٔ یک کامپیوتر را زیرِ قفل در رکورد می‌گذارد. `listener` = یک نشستِ sshd ِ تونل پورتش (`port`) را نگه داشته؛ اگر بنر نیست و این حالت به
+    PCR_STUCK_N بررسیِ پیاپی رسید، همان نشست (فقط همان) پس از آزاد شدنِ قفل بسته می‌شود. برمی‌گرداند خلاصهٔ یک‌خطی."""
     out = {}
 
     def put(n):
-        """«وضعِ» تونل/RustDesk (و «از کی») را زیرِ قفل در رکورد به‌روز می‌کند."""
+        """«وضعِ» تونل/RustDesk (و «از کی»، و شمارندهٔ تونلِ گیرکرده) را زیرِ قفل در رکورد به‌روز می‌کند."""
         now = L.now_str()
         st = n.setdefault("status", {})
         up = bool(tunnel or direct)
@@ -30,6 +43,23 @@ def watch_one(name, tunnel, direct, rd_state):
         st["tunnel_up"] = up
         if up:
             st["last_up"] = now
+        stuck = bool(listener and not tunnel)
+        if stuck:
+            st["stuck_n"] = int(st.get("stuck_n", 0)) + 1
+            st.setdefault("stuck_since", now)
+            changed = True                                                  # شمارنده باید ذخیره شود
+            last = float(st.get("stuck_cleared_ts", 0))
+            if st["stuck_n"] >= STUCK_N and time.time() - last >= STUCK_GAP:
+                st["stuck_cleared_at"] = now
+                st["stuck_cleared_ts"] = time.time()
+                st["stuck_cleared_n"] = int(st.get("stuck_cleared_n", 0)) + 1
+                st["stuck_n"] = 0
+                st.pop("stuck_since", None)
+                out["clear"] = True
+        elif st.get("stuck_n") or st.get("stuck_since"):
+            st["stuck_n"] = 0
+            st.pop("stuck_since", None)
+            changed = True
         if rd_state is not None:
             if st.get("rd_online") is None or bool(st.get("rd_online")) != bool(rd_state):
                 st["rd_since"] = now
@@ -53,22 +83,90 @@ def watch_one(name, tunnel, direct, rd_state):
         if out["skip"] and before == repr(n.get("status")):
             return out["line"]
         L.node_save(n)
+    if out.get("clear") and port:
+        out["line"] += "  (stuck tunnel session closed: %d)" % L.kill_tunnel(port)
     return out["line"]
 
 
+def sweep_tmp_dirs():
+    """فایل‌های `.tmp-*` ِ بازمانده (≥۱ ساعت) را از پوشه‌هایی که `write_atomic` در آن‌ها می‌نویسد پاک می‌کند: nodes، ctl، out، logs/* و پوشهٔ .ssh ِ سه کاربر."""
+    dirs = [L.NODES, L.CTL_DIR, L.OUT, L.BASE, L.INVITE_DIR]
+    for u in (L.TUNNEL_USER, L.ENROLL_USER, L.CTL_USER):
+        dirs.append("/var/lib/%s/.ssh" % u)
+    if os.path.isdir(L.LOGS):
+        dirs += [os.path.join(L.LOGS, d) for d in os.listdir(L.LOGS)]
+    return sum(L.sweep_tmp(d, 3600) for d in dirs)
+
+
+def update_rows(rows):
+    """کامپیوترهایی که برای به‌روزرسانیِ خودکار بررسی می‌شوند: همه، یا فقط همان که PCR_UPDATE_ONLY (نام) گفته (برای آزمون روی سرورِ زنده، تا کامپیوتر واقعی دست نخورد)."""
+    only = (os.environ.get("PCR_UPDATE_ONLY") or os.environ.get("PCR_WATCH_ONLY") or "").strip()
+    return [n for n in rows if n.get("name") and n.get("port") and (not only or n["name"] == only)]
+
+
+def auto_update(rows):
+    """کامپیوترهای آنلاینِ دارای عاملِ قدیمی را (به‌ترتیب، یکی‌یکی؛ هر تلاش در یک فرایندِ جدا با مهلت) با `pc NAME update-agent` به‌روز می‌کند.
+    نتیجه در رکوردِ کامپیوتر (agent_update) می‌ماند؛ خطوطِ گزارش را برمی‌گرداند. با PCR_WATCH_NO_UPDATE=1 اجرا نمی‌شود."""
+    lines = []
+    if os.environ.get("PCR_WATCH_NO_UPDATE") == "1":
+        return lines
+    for n in update_rows(rows):
+        n = L.node_load(n["name"]) or n
+        want, why = L.want_agent_update(n)
+        if not want or not L.routes(n):
+            continue
+        lines.append("%s agent update: %s" % (n["name"], why))
+        ok, text = L.push_agent(n, timeout=240)
+        L.record_agent_update(n["name"], ok, text)
+        lines.append("%s agent update %s: %s" % (n["name"], "sent" if ok else "FAILED", text[-120:].replace("\n", " ")))
+    return lines
+
+
+def kick_update():
+    """به‌روزرسانیِ عاملِ کامپیوترهای قدیمی را شروع می‌کند، بدونِ این‌که اجرای وضع‌سنجیِ ۲ دقیقه‌ای را معطل کند: یونیتِ oneshot ِ `pc-agent-update.service`
+    (نامِ دیگر: PCR_UPDATE_UNIT) با `systemctl start --no-block`؛ فقط با PCR_WATCH_INLINE=1 (آزمون) همین‌جا انجام می‌شود. یونیت نباشد فقط پیام می‌دهد (مهلتِ ۱۲۰ ثانیهٔ pc-watch.service)."""
+    unit = os.environ.get("PCR_UPDATE_UNIT", os.environ.get("PCR_UNIT_PREFIX", "pc-") + "agent-update.service")
+    if os.environ.get("PCR_WATCH_INLINE") != "1":
+        try:
+            if subprocess.run(["systemctl", "start", "--no-block", unit], capture_output=True, timeout=20).returncode == 0:
+                print("agent update: started %s" % unit)
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        # بدونِ یونیت (install.sh اجرا نشده) همین‌جا اجرا نمی‌کنیم: pc-watch.service مهلتِ ۱۲۰ ثانیه دارد و یک به‌روزرسانیِ کند آن را می‌کشت
+        print("agent update: wanted, but %s could not be started (run install.sh to install the unit)" % unit)
+        return
+    for line in auto_update(L.nodes()):
+        print(line)
+
+
 def main():
-    """نقطهٔ ورود: همهٔ کامپیوترها را می‌پیماید و status را به‌روز می‌کند."""
+    """نقطهٔ ورود: همهٔ کامپیوترها را می‌پیماید و status را به‌روز می‌کند؛ با `--update` فقط به‌روزرسانیِ عاملِ کامپیوترهای قدیمی (برای pc-agent-update.service)."""
+    if "--update" in sys.argv[1:]:
+        for line in auto_update(L.nodes()):
+            print(line)
+        return 0
     rows = L.nodes()
+    only = (os.environ.get("PCR_WATCH_ONLY") or "").strip()                      # آزمون: فقط همین کامپیوتر بررسی شود (کامپیوترهای واقعیِ سرورِ زنده دست نخورند)
+    if only:
+        rows = [n for n in rows if n.get("name") == only]
     ids = [(n.get("rd") or {}).get("id") for n in rows]
     online = L.rd_online(ids) if any(ids) else {}
     for n in rows:
         if not n.get("name") or not n.get("port"):
             continue
         rid = (n.get("rd") or {}).get("id")
-        line = watch_one(n["name"], L.up(n["port"]), L.direct_up(n, 2) if n.get("direct") else False, online.get(rid) if rid else None)
+        tunnel = L.up(n["port"])
+        listener = bool(L.tunnel_listener_pids(n["port"]))
+        if listener and not tunnel:                                          # بنر نیامد: یک بار با مهلتِ بلندتر (خطِ پرتلفات) تا تونلِ کند «گیرکرده» حساب نشود
+            tunnel = bool(L.banner("127.0.0.1", n["port"], 8))
+        line = watch_one(n["name"], tunnel, L.direct_up(n, 2) if n.get("direct") else False, online.get(rid) if rid else None, listener, n["port"])
         if line:
             print(line)
     L.prune_logs(30)
+    sweep_tmp_dirs()
+    if os.environ.get("PCR_WATCH_NO_UPDATE") != "1" and any(L.want_agent_update(L.node_load(n["name"]) or n)[0] for n in update_rows(rows)):
+        kick_update()
     return 0
 
 

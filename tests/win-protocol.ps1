@@ -1,8 +1,23 @@
-# تست‌ِ پروتکل: (Persian note) the port is only range-checked (1024-65535): the sandbox uses 228xx, the live server 223xx.
+# tests/win-protocol.ps1 - تستِ «پروتکل»: درخواست‌های شبکهٔ فایلِ راه‌اندازی را با ssh.exe ِ واقعیِ ویندوز علیه یک سرورِ آزمایشی (یا زنده) می‌آزماید.
 # Test harness (temporary): loads the FUNCTIONS of the filled setup file (not its main flow) with $Root pointed at a scratch folder
 # and exercises the network protocol with the real Windows ssh.exe against the sandbox server (through the ssh -L forward).
-param([string]$Setup, [string]$Work)
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\win-protocol.ps1 -Setup work\PC-Remote-Setup.bat -Work work\proto [-Name wintest-1] [-KeepTunnel]
+#
+# REQUIRED environment variable (v2.2 documents it):
+#   PCR_FWD_PORT  the LOCAL port that answers like the stand-in computer's sshd: the test's reverse tunnel forwards the server's port to
+#                 127.0.0.1:PCR_FWD_PORT (e.g. the port of an `ssh -L 2290:127.0.0.1:2290 root@server` forward of the sandbox sshd).
+#                 Without it the last check fails with «Bad remote forwarding specification».
+# Notes:
+#   * The computer name is -Name (default wintest-<random>): a name that is already enrolled with ANOTHER host key is refused by the server, so every run
+#     uses a fresh one. The enrolled name stays on the server: remove it with   pc remove <Name>   (the harness prints the exact command at the end).
+#   * The tunnel ssh.exe the harness starts is STOPPED at the end (it used to be left running and kept the caller's output pipe open, so the command hung);
+#     pass -KeepTunnel to leave it up for a manual follow-up test (its pid is printed as TUNPID and written to tunnel.pid).
+#   * Re-enrolment (v2.2): the same name + the same host key enrols again and the old tunnel key line is REPLACED (reply.replaced = true); this is checked too.
+param([string]$Setup, [string]$Work, [string]$Name = '', [switch]$KeepTunnel)
 $ErrorActionPreference = 'Stop'
+if (-not $env:PCR_FWD_PORT) { throw 'PCR_FWD_PORT is not set: it must be the local port that answers like the stand-in computer sshd (see the header of this file)' }
+if (-not $Name) { $Name = 'wintest-' + (-join ((1..4) | ForEach-Object { '0123456789abcdef'[(Get-Random -Maximum 16)] })) }
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $env:PCR_SELF = $Setup
 $env:PCR_ARGS = ''
@@ -32,11 +47,23 @@ $tunnelPub = (Get-Content -LiteralPath ($tk + '.pub') -Raw).Trim()
 $hostKey = (Get-Content -LiteralPath ($hk + '.pub') -Raw).Trim()
 $hostLine = ($hostKey -split ' ')[0..1] -join ' '
 
-$info = Ask-Server 'enroll' @{ computer = 'WINTEST'; user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
+$info = Ask-Server 'enroll' @{ computer = $Name.ToUpper(); user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
 T 'enroll through the real ssh.exe' ($info.ok -eq $true) ($info | ConvertTo-Json -Compress)
 T 'the invitation key is not left on disk after a request' (-not (Test-Path -LiteralPath (Join-Path $Root 'enroll_key'))) ''
-T 'enroll reply: name, port, admin key, RustDesk key' ($info.name -eq 'wintest' -and [int]$info.port -ge 1024 -and [int]$info.port -le 65535 -and $info.admin_pubkey -like 'ssh-ed25519 *' -and $info.rd.rd_key.Length -gt 20) ($info | ConvertTo-Json -Compress)
+T 'enroll reply: name, port, admin key, RustDesk key' ($info.name -eq $Name.ToLower() -and [int]$info.port -ge 1024 -and [int]$info.port -le 65535 -and $info.admin_pubkey -like 'ssh-ed25519 *' -and $info.rd.rd_key.Length -gt 20) ($info | ConvertTo-Json -Compress)
 Write-Host ('   port ' + $info.port + ', tunnel user ' + $info.tunnel_user + ', RustDesk server ' + $info.rd.rd_host + ':' + $info.rd.rd_port)
+T 'the first enrolment is a new registration (replaced = false)' (-not [bool]$info.replaced) ($info | ConvertTo-Json -Compress -Depth 3)
+# v2.2: the same name + the same host key enrols AGAIN (a reinstall / a manual registration): the old tunnel key line is replaced and the reply says so
+$info2 = Ask-Server 'enroll' @{ computer = $Name.ToUpper(); user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
+T 're-enrolment with the same host key and the same tunnel key: accepted, replaced = true, the same port, no key change' (($info2.ok -eq $true) -and ($info2.replaced -eq $true) -and ($info2.port -eq $info.port) -and ($info2.replaced_key -eq $false)) ($info2 | ConvertTo-Json -Compress -Depth 3)
+$tk2 = Join-Path $Root 'tunnel_key2'
+$r = Run-Native $kg ('-q -t ed25519 -N "" -C pc-remote@WINTEST2 -f "{0}"' -f $tk2) $null
+$pub2 = (Get-Content -LiteralPath ($tk2 + '.pub') -Raw).Trim()
+$info3 = Ask-Server 'enroll' @{ computer = $Name.ToUpper(); user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $pub2; host_key = $hostKey }
+T 're-enrolment with a NEW tunnel key: replaced = true, replaced_key = true, the same port (the old key line is gone from the server)' (($info3.ok -eq $true) -and ($info3.replaced -eq $true) -and ($info3.replaced_key -eq $true) -and ($info3.port -eq $info.port)) ($info3 | ConvertTo-Json -Compress -Depth 3)
+$info4 = Ask-Server 'enroll' @{ computer = $Name.ToUpper(); user = 'wintest-user'; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $tunnelPub; host_key = $hostKey }
+T 'and back to the first key (the harness keeps using tunnel_key)' (($info4.ok -eq $true) -and ($info4.replaced_key -eq $true)) ($info4 | ConvertTo-Json -Compress -Depth 3)
+Remove-Item -LiteralPath $tk2, ($tk2 + '.pub') -Force -ErrorAction SilentlyContinue
 
 # binary files over the SSH channel
 $zip = Join-Path $Root 'o.zip'; $exe = Join-Path $Root 'rd.exe'
@@ -63,6 +90,48 @@ T 'health through the computer''s own channel: ok, tunnel state, controller keys
 $da = @($hr.direct_allow)
 T 'health reply: direct_allow (the owner''s computers the server knows) holds only valid addresses' (($null -ne $hr.PSObject.Properties['direct_allow']) -and (@($da | Where-Object { -not (Test-IpText $_) }).Count -eq 0)) ($da -join ',')
 Write-Host ('   direct_allow entries: ' + $da.Count)
+# v2.2: the agent update path through the computer's own channel: the version + SHA-256, the exact agent.ps1 text, the setup file without an invitation
+T 'health reply: agent_latest and agent_sha256 (the agent decides to self-update from these)' (($null -ne $hr.PSObject.Properties['agent_latest']) -and ([string]$hr.agent_sha256 -match '^[0-9A-Fa-f]{64}$')) ($hr | ConvertTo-Json -Compress -Depth 3)
+$ai = Ask-Server 'agent-info' @{} 'node'
+T 'agent-info: version, sha256, size' (($ai.ok -eq $true) -and ([string]$ai.sha256 -match '^[0-9A-Fa-f]{64}$') -and ([int]$ai.size -gt 100000)) ($ai | ConvertTo-Json -Compress)
+$agf = Join-Path $Root 'agent-test.ps1'
+Fetch-FromServer 'agent-ps1' $agf 'node'
+T 'agent-ps1: arrives byte for byte (SHA-256 = agent-info)' ((Get-FileHash -LiteralPath $agf -Algorithm SHA256).Hash -eq ([string]$ai.sha256).ToUpper()) ''
+$agb = [IO.File]::ReadAllBytes($agf)
+T 'agent-ps1: UTF-8 with BOM and CRLF' (($agb[0] -eq 0xEF -and $agb[1] -eq 0xBB -and $agb[2] -eq 0xBF) -and ([Text.Encoding]::UTF8.GetString($agb).Contains("`r`n"))) ''
+$agt = [Text.Encoding]::UTF8.GetString($agb)
+T 'agent-ps1: no invitation key inside, and the version is the one agent-info announced' (($agt -match '\$EnrollKeyB64 = ''''') -and $agt.Contains("`$AgentVersion = '" + $ai.version + "'")) ''
+$psx = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$sc = Run-Native $psx ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" selfcheck' -f $agf) $null 90
+T 'agent-ps1: this Windows PowerShell loads it and answers selfcheck (the gate before a swap)' (([string]$sc.Out) -match ('PCR-SELFCHECK-OK ' + [regex]::Escape([string]$ai.version))) ([string]$sc.Out + [string]$sc.Err)
+Remove-Item -LiteralPath $agf -Force -ErrorAction SilentlyContinue
+$sbf = Join-Path $Root 'setup-test.bat'
+Fetch-FromServer 'setup-bat' $sbf 'node'
+$sbt = [IO.File]::ReadAllText($sbf)
+T 'setup-bat: the setup file for the desktop copy, with no invitation key' (($sbt.Contains('#<PS1>')) -and ($sbt -match '\$EnrollKeyB64 = ''''')) ''
+Remove-Item -LiteralPath $sbf -Force -ErrorAction SilentlyContinue
+# the agent's own pull path end to end (Update-Agent: fetch, SHA-256, selfcheck, backup, swap) - on a COPY inside -Work (never the real C:\ProgramData\PCRemote\agent.ps1 of this PC)
+$AgentFile = Join-Path $Root 'agent.ps1'
+[IO.File]::WriteAllText($AgentFile, "# old agent (test)`r`n", (New-Object Text.UTF8Encoding $true))
+$done = Update-Agent ([string]$ai.version) ([string]$ai.sha256)
+T 'Update-Agent: fetches the new agent, checks SHA-256 and selfcheck, swaps it in' (($done -eq $true) -and ((Get-FileHash -LiteralPath $AgentFile -Algorithm SHA256).Hash -eq ([string]$ai.sha256).ToUpper())) ''
+T 'Update-Agent: the previous agent is kept as agent.prev.ps1' ((Get-Content -LiteralPath (Join-Path $Root 'agent.prev.ps1') -Raw -Encoding UTF8).Contains('# old agent (test)')) ''
+T 'Update-Agent: no pull file is left behind' (-not (Test-Path -LiteralPath (Join-Path $Root 'agent-pull.ps1'))) ''
+$before = (Get-FileHash -LiteralPath $AgentFile -Algorithm SHA256).Hash
+$threw = $false; try { [void](Update-Agent ([string]$ai.version) ('0' * 64)) } catch { $threw = ([string]$_.Exception.Message) -match 'SHA-256 does not match' }
+T 'Update-Agent: a wrong SHA-256 is refused (PCR-E062), the working agent stays and nothing is left behind' ($threw -and ((Get-FileHash -LiteralPath $AgentFile -Algorithm SHA256).Hash -eq $before) -and -not (Test-Path -LiteralPath (Join-Path $Root 'agent-pull.ps1'))) ''
+T 'Update-Agent: the error text is classified as PCR-E062' ((Err-Match 'agent update failed: SHA-256 does not match (ABC)' 'PCR-E090') -eq 'PCR-E062') ''
+# the desktop copy of the setup file (Public Desktop\PC Remote): refreshed only if that folder exists; here a scratch Public folder
+$realPublic = $env:PUBLIC; $env:PUBLIC = (Join-Path $Root 'public')
+New-Item -ItemType Directory -Force -Path (Join-Path $env:PUBLIC 'Desktop\PC Remote') | Out-Null
+$dc = Join-Path $env:PUBLIC 'Desktop\PC Remote\PC-Remote-Setup.bat'
+$nochange = Update-DesktopCopy ([string]$ai.version)
+T 'Update-DesktopCopy: no desktop copy there = nothing is created' (($nochange -eq $false) -and -not (Test-Path -LiteralPath $dc)) ''
+[IO.File]::WriteAllText($dc, "@echo off`r`nrem old copy`r`n", (New-Object Text.UTF8Encoding $false))
+$ch = Update-DesktopCopy ([string]$ai.version)
+$dct = [IO.File]::ReadAllText($dc)
+T 'Update-DesktopCopy: an existing desktop copy is replaced by the server''s current setup file (no invitation key)' (($ch -eq $true) -and $dct.Contains('#<PS1>') -and $dct.Contains("`$AgentVersion = '" + $ai.version + "'") -and ($dct -match '\$EnrollKeyB64 = ''''')) ''
+$env:PUBLIC = $realPublic
 
 # generated texts
 $toml = Rd-Toml 0
@@ -92,5 +161,12 @@ Start-Sleep -Seconds 12
 Write-Host ('   tunnel process alive: ' + (-not $tp.HasExited))
 T 'tunnel ssh.exe stays up with the restricted tunnel key' (-not $tp.HasExited) ((Get-Content (Join-Path $Root 'tun.err') -Raw))
 Set-Content -LiteralPath (Join-Path $Root 'tunnel.pid') -Value $tp.Id
+if (-not $KeepTunnel) {
+    # the tunnel we started is ours (its pid is $tp.Id): stop it so that it does not outlive the test and hold the caller's output pipe open
+    try { Stop-Process -Id $tp.Id -Force -ErrorAction Stop } catch { }
+    Start-Sleep -Milliseconds 500
+    T 'the tunnel ssh.exe started by this harness is stopped at the end (nothing is left running)' ($null -eq (Get-Process -Id $tp.Id -ErrorAction SilentlyContinue)) ''
+}
 Write-Host ('RESULT: ' + $ok + ' passed, ' + $bad + ' failed')
-Write-Host ('PORT=' + $info.port + ' NAME=' + $info.name + ' TUNPID=' + $tp.Id)
+Write-Host ('PORT=' + $info.port + ' NAME=' + $info.name + ' TUNPID=' + $(if ($KeepTunnel) { $tp.Id } else { '(stopped)' }))
+Write-Host ('server cleanup (the enrolled test computer stays registered):  pc remove ' + $info.name)

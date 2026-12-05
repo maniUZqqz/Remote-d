@@ -1,9 +1,9 @@
 @echo off
 rem ======================================================================================================
-rem  PC Remote Controller (v2.1) - the owner's own console for his computers (Windows, one file, ONE double-click).
+rem  PC Remote Controller (v2.2) - the owner's own console for his computers (Windows, one file, ONE double-click).
 rem    * FIRST RUN SETS ITSELF UP: finds or fetches the ssh client (no Administrator rights needed), makes this computer's own SSH key,
 rem      registers it with the server using the invitation inside this file (valid until @@EXPIRES@@; revoke it afterwards with `pc revoke`),
-rem      and fetches the RustDesk client from the server when it is first needed
+rem      and (v2.2) fetches the RustDesk client from the server right on the first run too (not only when [Screen] is first pressed)
 rem    * the list of computers: online/offline (since when), health, last error (asked from the owner's server over SSH)
 rem    * [Screen]  the graphical desktop (RustDesk, connected to the owner's own server only; this program NEVER rewrites your own RustDesk settings)
 rem    * [Command line]  PowerShell on the computer over SSH, through the server as a jump host (or straight, for fixed-IP computers: the
@@ -467,8 +467,10 @@ function Health-Text($c) {
 # جزئیاتِ «چرا آفلاین است»: از کی، آخرین بارِ دیده‌شدن، آخرین نشانی، آخرین خطای گزارش‌شده (برای پیامِ PCR-E108).
 function Offline-Detail($c) {
     $t = @()
-    if ($c.status -and $c.status.since) { $t += ('از ' + $c.status.since + ' (ساعتِ سرور) آفلاین است') } else { $t += 'آفلاین است' }
-    if ($c.last_seen) { $t += ('آخرین بار ' + $c.last_seen + ' دیده شد') }
+    if ($c.status -and $c.status.last_up) { $t += ('از ' + $c.status.since + ' (ساعتِ سرور) آفلاین است؛ آخرین بار ' + $c.status.last_up + ' آنلاین دیده شد') }
+    elseif ($c.status -and $c.status.since) { $t += ('هیچ‌وقت آنلاین دیده نشده (نگهبانِ سرور از ' + $c.status.since + ' به آن نگاه می‌کند، و در این مدت تونلش هرگز بالا نبوده)') }
+    else { $t += 'هیچ‌وقت آنلاین دیده نشده' }
+    if ($c.last_seen) { $t += ('آخرین تماس با سرور ' + $c.last_seen) } else { $t += 'تا حالا با سرور تماسی نگرفته' }
     if ($c.last_ip) { $t += ('آخرین نشانی ' + $c.last_ip) }
     if ($c.health -and $c.health.last_error -and $c.health.last_error.code) { $t += ('آخرین خطای گزارش‌شدهٔ خودِ کامپیوتر: ' + $c.health.last_error.code + ' ' + $c.health.last_error.message) }
     return ($t -join ' · ')
@@ -1009,6 +1011,15 @@ function Setup-Controller {
     return $(if ($ok -or $DryRun) { 0 } else { 1 })
 }
 
+# اجرای اولِ خودکار (v2.2، طبقِ شرحِ اولیه: «اجرای اول ابزارها را هم آماده می‌کند»): کلاینتِ قابل‌حملِ RustDesk — فقط اگر روی این رایانه نیست — همان لحظهٔ اولین اجرا (در هر حالت: پنجره یا خطِ فرمان)
+# از سرور گرفته می‌شود، نه فقط وقتی «تصویر» زده شد. تنظیماتِ RustDesk ِ خودِ مالک دست نمی‌خورد. شکست (سرور/اینترنت) ⇒ خطای فارسیِ PCR-E109 (هشدار) و کارِ دیگر ادامه می‌دهد؛ دکمهٔ «تصویر» دوباره امتحان می‌کند.
+function First-Run-Client {
+    if (-not $RdExe -or $Cmd -eq 'shot' -or $Cmd -eq 'rdsetup') { return }
+    if (Find-RustDesk) { return }
+    Say 'اجرای اول: گرفتنِ کلاینتِ RustDesk از سرور (فقط یک بار؛ تنظیماتِ RustDesk ِ خودتان دست نمی‌خورد) ...'
+    try { [void](Get-RdClient) } catch { [void](Report-Error (Err-Match $_.Exception.Message 'PCR-E109') $_.Exception.Message 'RustDesk client (first run)') }
+}
+
 # آزمونِ بدونِ پنجره: ثبت (اولین اجرا)، فهرست، بعد از راهِ سرور (پرش) به «یک» کامپیوترِ روشن می‌رود و `hostname` می‌زند.
 # $want = نامِ کامپیوتر (selftest NAME)؛ بدونِ آن، اولین کامپیوترِ روشن؛ و برنامه می‌گوید کدام را برداشت (و اگر چند تا روشن بود، آن را هم می‌گوید).
 function Self-Test($want) {
@@ -1019,7 +1030,7 @@ function Self-Test($want) {
     $online = @($script:Computers | Where-Object { Is-Online $_ })
     if ($want) {
         $c = $script:Computers | Where-Object { $_.name -eq $want } | Select-Object -First 1
-        if (-not $c) { throw ('کامپیوتری به نام «' + $want + '» در فهرست نیست.') }
+        if (-not $c) { throw (Computer-Not-Found-Text $want) }
         if (-not (Is-Online $c)) { Say ('selftest: ' + $want + ' is offline (' + (Offline-Detail $c) + '); nothing to test'); return 1 }
     } else {
         $c = $online | Select-Object -First 1
@@ -1033,11 +1044,35 @@ function Self-Test($want) {
     return 0
 }
 
+# متنِ خامِ خطای «کامپیوتری با این نام نیست» (برای PCR-E118): نامِ تایپ‌شده، نام‌های موجود، و پیشنهادِ «منظورتان این بود؟» برای نامِ شبیه
+# (زیررشته یا فاصلهٔ ویرایشِ ≤ ۲). خالص (فقط از $script:Computers می‌خواند).
+function Computer-Not-Found-Text($name) {
+    $names = @($script:Computers | ForEach-Object { [string]$_.name })
+    $typed = ([string]$name).ToLower()
+    $near = @($names | Where-Object { $n = $_.ToLower(); $typed.Length -ge 2 -and ($n.Contains($typed) -or $typed.Contains($n) -or ((Edit-Distance $n $typed) -le 2)) })
+    return ('computer not found in the list: ' + $name + $(if ($near.Count) { ' (did you mean: ' + ($near -join ', ') + '?)' } else { '' }) + $(if ($names.Count) { ' | available: ' + ($names -join ', ') } else { ' | the list is empty' }) + ' | run: list')
+}
+
+# فاصلهٔ ویرایش (Levenshtein) بینِ دو رشته؛ برای پیشنهادِ نامِ شبیه. خالص.
+function Edit-Distance($a, $b) {
+    $a = [string]$a; $b = [string]$b
+    $prev = 0..$b.Length
+    for ($i = 1; $i -le $a.Length; $i++) {
+        $cur = @($i)
+        for ($j = 1; $j -le $b.Length; $j++) {
+            $cost = $(if ($a[$i - 1] -eq $b[$j - 1]) { 0 } else { 1 })
+            $cur += [Math]::Min([Math]::Min($prev[$j] + 1, $cur[$j - 1] + 1), $prev[$j - 1] + $cost)
+        }
+        $prev = $cur
+    }
+    return $prev[$b.Length]
+}
+
 # یک کامپیوتر را با نامش از فهرستِ گرفته‌شده برمی‌گرداند (یا خطای فارسیِ روشن).
 function Find-Computer($name) {
-    # یک کامپیوتر را با نامش از فهرستِ گرفته‌شده برمی‌گرداند (یا خطای فارسیِ روشن)
+    # یک کامپیوتر را با نامش از فهرستِ گرفته‌شده برمی‌گرداند. نامِ غلط (غلطِ تایپی) ⇒ کدِ مشخصِ PCR-E118 با «نام‌های موجود» و (اگر شبیه بود) پیشنهاد، نه خطای ناشناخته
     $c = $script:Computers | Where-Object { $_.name -eq $name } | Select-Object -First 1
-    if (-not $c) { throw ('کامپیوتری به نام «' + $name + '» در فهرست نیست.') }
+    if (-not $c) { throw (Computer-Not-Found-Text $name) }
     return $c
 }
 
@@ -1118,6 +1153,8 @@ function Dry-Actions {
     Say '--- button «RDP»'; Act-Rdp $c
     Say '--- button «عیب‌یابی» (a computer)'; Act-Diagnose $c
     if ($off) { Say '--- a computer that is offline'; $script:Offline = $false; [void](Refuse-If-Offline $off) }
+    Say '--- a mistyped computer name (CLI mode: run / put / get / screen / doctor NAME): its own code PCR-E118 with the list of names, not the unknown error'
+    try { [void](Find-Computer ($(if ($c) { ([string]$c.name).Substring(0, [Math]::Max(1, ([string]$c.name).Length - 1)) + 'x' } else { 'typo' }))) } catch { [void](Report-Error (Err-Match $_.Exception.Message 'PCR-E190') $_.Exception.Message 'mistyped computer name') }
     Say 'PCR-RESULT: ok'
     return 0
 }
@@ -1130,6 +1167,7 @@ try {
     Guard 'key' 'PCR-E102' { Ensure-Key }
     Write-BaseKnown
     Guard 'registration' 'PCR-E105' { Enroll-Controller }
+    First-Run-Client
     if ($DryRun -and $Cmd -in @('put', 'get', 'run', 'screen') -and @($Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' }).Count -ge 2) { $code = Cli-Mode $Cmd @($Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' } | Select-Object -Skip 1) }          # dryrun با آرگومانِ واقعی: همان مسیرِ خطِ فرمان، فقط چاپ (مسیرِ دارای فاصله را هم می‌آزماید)
     elseif ($DryRun) { if (-not $NoGui) { Ensure-WinForms }; $code = Dry-Actions }
     elseif ($Cmd -eq 'setup') { $code = Setup-Controller }

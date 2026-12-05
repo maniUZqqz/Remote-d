@@ -13,6 +13,9 @@
     pc NAME gui                  شناسه و رمزِ RustDesk ِ آن کامپیوتر (تصویرِ گرافیکی) + راهِ وصل شدن
     pc NAME rdp [پورت] [--enable] [--launch]   فرمانِ ssh -L برای RDP (ویندوزِ Pro) از راهِ همین تونل
     pc NAME upgrade [ساعت]       فایلِ راه‌اندازیِ تازه را روی کامپیوتر می‌فرستد و بی‌صدا اجرا می‌کند (برای کامپیوترِ قدیمی)
+    pc NAME update-agent         فقط «عامل» (agent.ps1) ِ نسخهٔ تازه را جایگزین می‌کند (SHA-256 + selfcheck + پشتیبان)؛ Setup دوباره اجرا نمی‌شود.
+                                 pc-watch همین را خودکار برای عاملِ قدیمی می‌زند (خاموش کردن: touch out/no-auto-update)
+    pc update-agents             عاملِ همهٔ کامپیوترهای آنلاینِ قدیمی را به‌روز می‌کند
     pc add-direct NAME HOST PORT [PORTِ_RUSTDESK]   «حالتِ IP ثابت»: HOST = نشانی یا auto (آخرین IPی که سرور دیده)
     pc del-direct NAME           حالتِ IP ثابت را برمی‌دارد (فقط تونل)
     pc sync-keys [NAME]          کلیدِ کنترلرها را روی کامپیوترهای آنلاین مجاز می‌کند
@@ -63,10 +66,8 @@ def stamp(ts):
 
 
 def known_hosts_line():
-    """خطِ known_hosts ِ خودِ این سرور (برای فایل‌های راه‌اندازی/کنترلر)."""
-    with open(L.HOST_KEY, encoding="utf-8") as fh:
-        hk = fh.read().split()
-    return "%s %s %s" % (L.known_host_pattern(L.PUBLIC_HOST, L.SSH_PORT), hk[0], hk[1])
+    """خطِ known_hosts ِ خودِ این سرور (برای فایل‌های راه‌اندازی/کنترلر) — همان `pcrlib.known_hosts_line`."""
+    return L.known_hosts_line()
 
 
 # ---------------------------------------------------------------- فهرست -----------------------------------------------------
@@ -88,8 +89,14 @@ def cmd_list(args):
         print("    health: %s" % L.health_text(node_rec))
         st = r.get("status") or {}
         if st.get("since"):
-            print("    since %s: %s%s" % (st["since"], "online" if st.get("tunnel_up") else "OFFLINE",
-                                           "" if st.get("tunnel_up") else "  (last seen %s, last address %s)" % (r.get("last_seen") or "-", r.get("last_ip") or "-")))
+            if st.get("tunnel_up"):
+                print("    since %s: online" % st["since"])
+            else:
+                print("    OFFLINE: %s" % L.offline_phrase(node_rec))
+        au = node_rec.get("agent_update") or {}
+        if au.get("to") and L._vkey((node_rec.get("health") or {}).get("version") or "0") < L._vkey(L.AGENT_VERSION):
+            print("    agent update to %s: last attempt %s (%s%s)" % (au["to"], au.get("at", "?"), "sent" if au.get("ok") else "FAILED",
+                                                                      (": " + au["msg"][:80]) if au.get("msg") and not au.get("ok") else ""))
         if r["direct"]:
             print("    fixed-IP ssh: %s:%s %s" % (r["direct"]["host"], r["direct"]["port"], "UP" if r["direct"]["up"] else "not reachable"))
         if r["rd"]:
@@ -129,21 +136,7 @@ def make_invite(hours, kind):
 
     with open(key, "rb") as fh:
         enroll_b64 = base64.b64encode(fh.read()).decode()
-    with open(L.CTL_TEMPLATE if kind == "ctl" else L.TEMPLATE, encoding="utf-8") as fh:
-        t = fh.read()
-    with open(L.COMMON_PS, encoding="utf-8") as fh:                       # کدِ مشترکِ هر دو قالب (خطاها، لاگ، تلاشِ دوباره، پنجرهٔ فارسی)
-        t = t.replace("@@COMMON_PS@@", fh.read())
-    with open(L.ERRORS_JSON, encoding="utf-8") as fh:                     # فهرستِ خطاهای فارسی داخلِ خودِ فایل است (آفلاین هم کار کند)
-        t = t.replace("@@ERRORS_JSON@@", json.dumps(json.load(fh), ensure_ascii=False, separators=(",", ":")))
-    subs = {"@@HOST@@": L.PUBLIC_HOST, "@@SSH_PORT@@": str(L.SSH_PORT), "@@KNOWN_HOSTS@@": known_hosts_line(),
-            "@@AGENT_VERSION@@": L.AGENT_VERSION, "@@OPENSSH_ZIP_URL@@": L.OPENSSH_ZIP_URL,
-            "@@ENROLL_KEY_B64@@": enroll_b64, "@@ZIP_SHA256@@": L.ZIP_SHA256, "@@RD_HOST@@": L.RD_HOST,
-            "@@RD_PORT@@": str(L.RD_PORT), "@@RD_RELAY@@": str(L.RD_RELAY_PORT), "@@RD_KEY@@": L.rd_key(),
-            "@@RD_EXE@@": L.RD_CLIENT_EXE, "@@RD_SHA256@@": L.RD_CLIENT_SHA256, "@@RD_VERSION@@": L.RD_CLIENT_VERSION,
-            "@@ENROLL_USER@@": L.ENROLL_USER, "@@CTL_USER@@": L.CTL_USER,
-            "@@EXPIRES@@": time.strftime("%Y-%m-%d %H:%M", time.localtime(expires))}
-    for k, v in subs.items():
-        t = t.replace(k, v)
+    t = L.render_template(kind, enroll_b64, time.strftime("%Y-%m-%d %H:%M", time.localtime(expires)))      # قالب + کدِ مشترک + فهرستِ خطاها + مقدارها (CRLF)
     name = "PC-Remote-%s-%s.bat" % ("Controller" if kind == "ctl" else "Setup", iid)
     out = os.path.join(L.OUT, name)
     L.write_atomic(out, t.replace("\r\n", "\n").replace("\n", "\r\n"), mode=0o600)
@@ -173,13 +166,8 @@ def cmd_revoke(iid):
 
 # ---------------------------------------------------------------- حذف / کنترلر / کلیدها -------------------------------------
 def kill_tunnel(port):
-    """نشستِ sshd ِ تونلِ همین پورت را (آن که روی 127.0.0.1:port گوش می‌دهد) می‌بندد؛ تونلِ کامپیوترهای دیگر دست نمی‌خورد."""
-    r = subprocess.run(["ss", "-ltnpH", "sport = :%d" % int(port)], capture_output=True, text=True)
-    for pid in set(re.findall(r"pid=(\d+)", r.stdout)):
-        try:
-            os.kill(int(pid), 15)
-        except OSError:
-            pass
+    """نشستِ sshd ِ تونلِ همین پورت را می‌بندد (فقط نشستِ کاربرِ تونل؛ تونلِ کامپیوترهای دیگر دست نمی‌خورد) — `pcrlib.kill_tunnel`."""
+    return L.kill_tunnel(port)
 
 
 def cmd_remove(name):
@@ -369,6 +357,31 @@ def cmd_upgrade(n, hours):
     return 0 if ok else 1
 
 
+def cmd_update_agent(n):
+    """`pc NAME update-agent`: فقط agent.ps1 ِ نسخهٔ تازه را روی کامپیوتر می‌گذارد (scp یا stdin، SHA-256، selfcheck، پشتیبانِ agent.prev.ps1) و کارِ
+    سلامت‌سنج را فوراً اجرا می‌کند؛ Setup دوباره اجرا نمی‌شود. نتیجه در رکوردِ کامپیوتر (agent_update) ثبت می‌شود و شمارندهٔ شکست‌های خودکار صفر می‌شود."""
+    print("agent on %s: %s -> %s" % (n["name"], (n.get("health") or {}).get("version") or "?", L.AGENT_VERSION))
+    ok, text = L.push_agent(n)
+    L.record_agent_update(n["name"], ok, text, manual=True)
+    print("%s: %s" % ("updated" if ok else "FAILED", text))
+    return 0 if ok else 1
+
+
+def cmd_update_agents(args):
+    """`pc update-agents`: عاملِ همهٔ کامپیوترهایی که الان آنلاین‌اند و نسخه‌شان قدیمی‌تر است به‌روز می‌شود. کدِ خروج ۰ اگر همه موفق بودند."""
+    rc = 0
+    for n in L.nodes():
+        cur = (n.get("health") or {}).get("version")
+        if not cur or L._vkey(cur) >= L._vkey(L.AGENT_VERSION):
+            print("%-22s skipped (%s)" % (n["name"], "no agent report" if not cur else "agent %s is current" % cur))
+            continue
+        if not L.routes(n):
+            print("%-22s skipped (not reachable)" % n["name"])
+            continue
+        rc |= cmd_update_agent(n)
+    return rc
+
+
 # ---------------------------------------------------------------- عیب‌یابی / فهرستِ خطاها -------------------------------------------
 SEV_FA = {"error": "خطا", "warn": "هشدار", "info": "اطلاع"}
 
@@ -532,6 +545,8 @@ def main(argv):
         return cmd_ctl_remove(argv[1], push="--no-push" not in argv[2:])
     if a0 == "rd":
         return cmd_rd()
+    if a0 == "update-agents":
+        return cmd_update_agents(argv[1:])
     if a0 == "doctor":
         return cmd_doctor(argv[1:])
     if a0 == "errors":
@@ -542,6 +557,8 @@ def main(argv):
         return cmd_gui(n)
     if rest and rest[0] == "rdp":
         return cmd_rdp(n, rest[1:])
+    if rest and rest[0] == "update-agent":
+        return cmd_update_agent(n)
     if rest and rest[0] == "upgrade":
         return cmd_upgrade(n, float(rest[1]) if len(rest) > 1 else 2)
     label, host, port = pick_route(n)

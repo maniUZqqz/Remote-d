@@ -1,0 +1,10 @@
+# PC Remote - به‌روزرسانیِ خودکارِ «عامل» ِ کامپیوترهای آنلاینِ قدیمی (v2.2). pc-watch آن را با `systemctl start --no-block` راه می‌اندازد؛ یک یونیتِ oneshot
+# هم‌زمان دو بار اجرا نمی‌شود (همین قفل است). فقط agent.ps1 (با SHA-256 + selfcheck + پشتیبان) جایگزین می‌شود. خاموش کردن: touch @@BASE@@/out/no-auto-update
+[Unit]
+Description=PC Remote - replace an outdated agent on the online computers (agent.ps1 only)
+
+[Service]
+Type=oneshot
+ExecStart=@@BASE@@/bin/pc-watch --update
+TimeoutStartSec=900
+Nice=10

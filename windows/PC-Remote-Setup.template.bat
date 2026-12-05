@@ -1,18 +1,19 @@
 @echo off
 rem ======================================================================================================
-rem  PC Remote (v2.1) - lets the server's administrator work on THIS computer like on a server. ONE double-click does everything:
+rem  PC Remote (v2.2) - lets the server's administrator work on THIS computer like on a server. ONE double-click does everything:
 rem    * checks the computer first (Windows, PowerShell, disk, clock, internet, the server, antivirus, proxy/VPN, other SSH/RustDesk installs)
 rem    * installs what is missing (OpenSSH: Windows feature, else the copy from the server) and RustDesk (the copy from the server)
 rem    * command line (PowerShell over SSH) + files - through an encrypted reverse tunnel (works with a changing IP)
 rem    * the graphical desktop (RustDesk, connected ONLY to the owner's own server @@RD_HOST@@)
 rem    * detects by itself whether this computer's public IP is reachable from outside (fixed IP) and offers the direct mode then
-rem    * a self-repair agent (a SYSTEM task every 5 minutes + at start-up) that restarts what broke and reports to the server
+rem    * a self-repair agent (a SYSTEM task every 5 minutes + at start-up) that restarts what broke, reports to the server and updates itself from it
+rem    * NOTE: the OpenSSH default shell is switched to PowerShell (so remote commands are PowerShell, not cmd.exe); "remove" puts the old value back
 rem    * every problem is explained in Persian with a code (PCR-Exxx), what to do, what to install, and a "fix it" button
 rem  Run it once (double-click; Windows asks "Yes" for Administrator rights). Valid until @@EXPIRES@@.
 rem  Nothing is opened to the internet or to the local network unless this computer's IP is reachable AND you agree: this computer keeps
 rem  an encrypted tunnel to the server (@@HOST@@), and its SSH server listens only on 127.0.0.1 of this computer, keys only.
 rem  Undo everything:  PC-Remote-Setup.bat remove       Test without changing anything:  PC-Remote-Setup.bat dryrun
-rem  Options:  setup silent user=NAME | direct ssh=2222 rd=21118 from=1.2.3.4,5.6.7.8 [ctl=off] | direct off | direct=auto | repair | health | diag | panel | guide | remove
+rem  Options:  setup silent user=NAME | direct ssh=2222 rd=21118 from=1.2.3.4,5.6.7.8 [ctl=off] | direct off | direct=auto | repair | health | diag | panel | guide | remove | selfcheck
 rem  (fixed-IP mode: the firewall opens for the server; the owner's own computers - known to the server as controllers - are added automatically unless from=... or ctl=off is given)
 rem  Independent of NMarketing / InstAI - it is for the whole computer.
 rem ======================================================================================================
@@ -24,7 +25,7 @@ set "PCR_RC=%ERRORLEVEL%"
 if "%PCR_RC%"=="3" exit /b 0
 if /i "%~1"=="panel" exit /b 0
 if /i "%~1"=="guide" exit /b 0
-echo %PCR_ARGS% | findstr /i /c:"silent" /c:"dryrun" >nul && exit /b %PCR_RC%
+echo %PCR_ARGS% | findstr /i /c:"silent" /c:"dryrun" /c:"selfcheck" >nul && exit /b %PCR_RC%
 echo.
 pause
 exit /b 0
@@ -111,6 +112,7 @@ h1{font-size:21px;margin:0 0 4px}
 .v{font-size:19px;font-weight:bold;direction:ltr;text-align:right;unicode-bidi:plaintext}
 code{background:#0b0d11;border:1px solid #262b35;border-radius:6px;padding:2px 7px;direction:ltr;unicode-bidi:plaintext}
 ol,ul{margin:4px 0 0;padding-inline-start:20px}
+table.codes{border-collapse:collapse;margin-top:8px;font-size:13px;width:100%}table.codes td{border-top:1px solid #262b35;padding:5px 8px;vertical-align:top}table.codes td:first-child{direction:ltr;white-space:nowrap;color:#9aa0a6}
 li.good{color:#56d98a;list-style:'✔ '}li.bad{color:#f98a8a;list-style:'✘ '}li.note{color:#9aa0a6;list-style:'ℹ '}
 .errbox{margin-top:10px;background:#2a1414;border:1px solid #5a2626;border-radius:10px;padding:10px 14px;color:#f2d0d0}
 .errbox b.code{direction:ltr;unicode-bidi:plaintext;display:inline-block;color:#ffb4b4}
@@ -129,9 +131,15 @@ li.good{color:#56d98a;list-style:'✔ '}li.bad{color:#f98a8a;list-style:'✘ '}l
 رمزِ دائمیِ دسترسیِ بی‌حضور روی همین کامپیوتر ساخته شد و فقط نزدِ مدیر است: در سرور (<code>pc @@NAME@@ gui</code>) و روی همین کامپیوتر در فایلِ <code>@@RDFILE@@</code> (فقط برای Administrator ها)؛ برای همین اینجا نوشته نمی‌شود. RustDesk فقط به سرورِ خودِ مالک وصل می‌شود (نه سرورِ عمومیِ RustDesk). اگر کسی وصل شود، پنجرهٔ RustDesk آن را نشان می‌دهد.</div></div>
 <div class="card"><div class="k">نوعِ IP و حالتِ IP ثابت (اختیاری، پیش‌فرض خاموش)</div>
 <div>@@IPNOTE@@<br>@@DIRECT@@</div></div>
+<div class="card"><div class="k">پوستهٔ پیش‌فرضِ SSH روی این کامپیوتر و نوشتنِ فرمان‌های راه‌دور</div>
+<div>@@SHELLNOTE@@<br>
+<b>چطور فرمان بنویسم؟</b> هر چه با <code>pc @@NAME@@ run '...'</code> یا از دکمهٔ «فرمانِ تکی» می‌فرستید <b>PowerShell</b> است، نه cmd: <code>pc @@NAME@@ run 'Get-ChildItem C:\Users'</code>، <code>pc @@NAME@@ run 'Get-Service sshd'</code>. در PowerShell ِ ۵٫۱ به‌جای <code>&amp;&amp;</code> از <code>;</code> استفاده کنید. دستورهای cmd را این‌طور بدهید: <code>pc @@NAME@@ run 'cmd /c "dir C:\"'</code>. مسیرِ دارای فاصله را در نقل‌قول بگذارید. در <code>pc @@NAME@@ put/get</code> مسیرِ ویندوز را با اسلشِ رو به جلو بنویسید (<code>C:/Users/...</code>).</div></div>
 <div class="card"><div class="k">رمز و امنیت</div>
 <div>اتصالِ خطِ فرمان فقط با «کلیدِ رمزنگاری» است، نه رمزِ عبور — پس چیزی برای به‌خاطر سپردن نیست. اگر «حالتِ IP ثابت» خاموش باشد هیچ دری به اینترنت یا شبکهٔ محلی باز نمی‌شود؛ فقط همین کامپیوتر به سرور وصل می‌شود. سرویسِ داخلیِ SSH: <b>@@SSHD@@</b> · تونل: <b>@@TASK@@</b> · تعمیرِ خودکار: <b>@@AGENT@@</b>.</div></div>
 @@ERR@@
+<div class="card"><div class="k">فهرستِ کاملِ کدهای خطا</div>
+<div>هر پیامِ خطا یک کد (<code>PCR-Exxx</code>) دارد. فهرستِ کامل با «چه شد / علت / چه کنید»: روی سرور <code>pc errors</code>؛ در مخزن: <code>docs/ERRORS-fa.md</code> (<code>github.com/maniUZqqz/Remote-d</code>)؛ و همین‌جا (آفلاین هم کار می‌کند):
+<details><summary>نمایشِ همهٔ کدهای این کامپیوتر (@@CODECOUNT@@ کد)</summary><table class="codes">@@CODETABLE@@</table></details></div></div>
 <div class="card"><div class="k">اگر وصل نشد (عیب‌یابی)</div>
 <ol><li>اینترنتِ این کامپیوتر روشن باشد.</li><li>یکی دو دقیقه صبر کنید؛ تونل خودش دوباره تلاش می‌کند و عاملِ تعمیر هر ۵ دقیقه آنچه خراب شده را درست می‌کند.</li><li>اگر باز نشد، «PC Remote.bat» را باز کنید و «بررسی و تعمیر (همین الان)» را بزنید، یا همین فایل را دوباره اجرا کنید.</li><li>روی سرور: <code>pc doctor @@NAME@@</code> علت و راه‌حل را به فارسی می‌گوید؛ لاگ‌ها: <code>@@LOG@@</code> (و نسخه‌ای هم روی سرور).</li></ol></div>
 <div class="card"><div class="k">قطعِ کاملِ دسترسی</div>
@@ -179,20 +187,54 @@ function Svc($action, $name) {
     }
 }
 
-# قاعدهٔ فایروالِ ورودیِ TCP فقط برای «یک» پورت می‌سازد؛ اختیاری فقط از نشانی‌های داده‌شده (فهرستِ ویرگولی). در dryrun فقط چاپ.
-function Fw-Rule($name, $display, $port, $from) {
-    # قاعدهٔ ورودیِ TCP برای «یک» پورت؛ $from (ویرگولی) اگر داده شود فقط از همان نشانی‌ها
-    if ($DryRun) { Dry ('firewall rule ' + $name + ': inbound TCP ' + $port + $(if ($from) { ' only from ' + $from } else { ' from anywhere' })); return }
-    Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
-    $p = @{ Name = $name; DisplayName = $display; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = $port; Action = 'Allow'; Profile = 'Any' }
-    if ($from) { $p.RemoteAddress = @($from -split ',') }
-    New-NetFirewallRule @p | Out-Null
+# آیا متنِ این خطا یعنی «سرویسِ فایروالِ ویندوز (MpsSvc) خاموش/غیرفعال است»؟ (ویندوز در آن حالت هنگامِ ساختنِ قاعده می‌گوید «There are no more endpoints
+# available from the endpoint mapper» = PCR-E090 ِ دیده‌شده در نصبِ واقعی.) خالص.
+function Test-FirewallOffError($msg) {
+    return ([string]$msg -match 'no more endpoints available from the endpoint mapper|0x800706D9|Windows Firewall service is not running')
 }
 
-# یک قاعدهٔ فایروال را برمی‌دارد (در dryrun فقط چاپ).
+# قاعدهٔ فایروالِ ورودیِ TCP فقط برای «یک» پورت می‌سازد؛ اختیاری فقط از نشانی‌های داده‌شده (فهرستِ ویرگولی). در dryrun فقط چاپ.
+# سرویسِ فایروال خاموش باشد ⇒ استثنایی با متنِ «the Windows Firewall service is not running (...)» (PCR-E051) به‌جای خطای ناشناخته.
+function Fw-Rule($name, $display, $port, $from) {
+    # قاعدهٔ ورودیِ TCP برای «یک» پورت؛ $from (ویرگولی) اگر داده شود فقط از همان نشانی‌ها
+    Inject-Throw 'PCR-E051' 'New-NetFirewallRule : There are no more endpoints available from the endpoint mapper.'
+    if ($DryRun) { Dry ('firewall rule ' + $name + ': inbound TCP ' + $port + $(if ($from) { ' only from ' + $from } else { ' from anywhere' })); return }
+    try {
+        Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        $p = @{ Name = $name; DisplayName = $display; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = $port; Action = 'Allow'; Profile = 'Any' }
+        if ($from) { $p.RemoteAddress = @($from -split ',') }
+        New-NetFirewallRule @p | Out-Null
+    } catch {
+        if (Test-FirewallOffError $_.Exception.Message) { throw ('the Windows Firewall service is not running (' + ([string]$_.Exception.Message).Trim() + ')') }
+        throw
+    }
+}
+
+# یک قاعدهٔ فایروال را برمی‌دارد (در dryrun فقط چاپ). هرگز استثنا نمی‌دهد (سرویسِ فایروال خاموش باشد هم؛ آن‌وقت قاعده‌ای هم نیست که برداشته شود).
 function Fw-Remove($name) {
     if ($DryRun) { Dry ('remove firewall rule ' + $name); return }
-    Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+    try { Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue } catch { Log 'WARN' ('could not remove firewall rule ' + $name + ': ' + $_.Exception.Message) }
+}
+
+# قاعدهٔ موقتِ آزمونِ دسترسی را می‌سازد. سرویسِ فایروال خاموش باشد (PCR-E051) خطای فارسیِ مشخص گزارش می‌شود ولی ادامه می‌دهیم: فایروال خاموش است
+# پس چیزی جلوی آزمون را نمی‌گیرد. برمی‌گرداند آیا قاعده ساخته شد؛ هر خطای دیگر دوباره پرتاب می‌شود.
+function Open-ProbeRule($port, $from) {
+    try { Fw-Rule $FwProbe 'PC Remote - temporary reachability test' $port $from; return $true }
+    catch {
+        $m = $_.Exception.Message
+        if (-not (Test-FirewallOffError $m)) { throw }
+        [void](Report-Error 'PCR-E051' $m 'IP type detection')
+        Say '    the Windows Firewall service is off: nothing blocks the test, so it continues without the temporary rule'
+        return $false
+    }
+}
+
+# حالتِ IP ثابت بدونِ فایروالِ روشن ممکن نیست (دسترسی باید فقط به سرور محدود شود): اگر سرویسِ فایروال خاموش است پیش از هر تغییری استثنای PCR-E051 می‌دهد.
+function Require-Firewall {
+    Inject-Throw 'PCR-E051' 'New-NetFirewallRule : There are no more endpoints available from the endpoint mapper.'
+    if ($DryRun) { return }
+    $fw = Get-Service MpsSvc -ErrorAction SilentlyContinue
+    if ($fw -and $fw.Status -ne 'Running') { throw 'the Windows Firewall service is not running: fixed-IP mode needs it (the direct port is limited to the server by a firewall rule), so it was not turned on' }
 }
 
 # اطلاعاتِ ثبتِ این کامپیوتر روی سرور (node.json: نام، پورت، کاربر) یا $null اگر هنوز ثبت نشده.
@@ -489,7 +531,7 @@ function Use-InviteKey($on) {
 # آرگومان‌های ssh برای یک درخواست به سرور: کانالِ دعوت (enroll_key) یا کانالِ کامپیوتر (tunnel_key)، known_hosts ِ سنجاق‌شده، کاربرِ pcenroll.
 function Ssh-Args($request, $channel) {
     $key = $(if ($channel -eq 'node') { Join-Path $Root 'tunnel_key' } else { Join-Path $Root 'enroll_key' })
-    return ('-i "{0}" -p {4} -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={1}" {5}@{2} {3}' -f `
+    return ('-i "{0}" -p {4} -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={1}" {5}@{2} {3}' -f `
             $key, (Join-Path $Root 'known_hosts'), $HostName, $request, $SshPort, $EnrollUser)
 }
 
@@ -500,15 +542,25 @@ function Dry-Reply($request) {
         'enroll' { return [pscustomobject]@{ ok = $true; name = 'dryrun-pc'; port = 22399; host = $HostName; tunnel_user = 'pcremote';
                    admin_pubkey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN';
                    ctl_pubkeys = @('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN pc-remote-ctl:dryrun');
-                   client_ip = '203.0.113.7'; rd = [pscustomobject]@{ rd_key = $RdKey } } }
+                   client_ip = '203.0.113.7'; rd = [pscustomobject]@{ rd_key = $RdKey };
+                   replaced = [bool](Test-Inject 'PCR-E042'); replaced_key = $true; old_key_lines = 1; previous = '2026-11-13 09:00:00' } }
+        'diag'   { return [pscustomobject]@{ ok = $true; stored = 'diag-dryrun.json' } }
         'gui'    { return [pscustomobject]@{ ok = $true; online = $true; id = 'dry' } }
         'direct' { return [pscustomobject]@{ ok = $true; host = '203.0.113.7' } }
         'ping'   { return [pscustomobject]@{ ok = $true; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); client_ip = (Mock-Value 'PUBLIC_IP' '203.0.113.7'); agent_latest = $AgentVersion } }
-        'check'  { return [pscustomobject]@{ ok = $true; message = 'SSH-2.0-dry'; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } }
+        'check'  {
+            # آزمون: PCR_MOCK_CHECK = ok (پیش‌فرض) | down (تونل بالا نیست) | login-auth | login-timeout (تونل بالا ولی ورودِ مدیر شکست خورد)
+            switch (Mock-Value 'CHECK' 'ok') {
+                'down'          { return [pscustomobject]@{ ok = $false; message = 'the tunnel is not up yet' } }
+                'login-auth'    { return [pscustomobject]@{ ok = $false; message = 'login through the tunnel failed: admin@127.0.0.1: Permission denied (publickey).' } }
+                'login-timeout' { return [pscustomobject]@{ ok = $false; message = 'login through the tunnel failed: ssh: connect to host 127.0.0.1 port 22302: Connection timed out' } }
+                default         { return [pscustomobject]@{ ok = $true; message = 'SSH-2.0-dry'; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } }
+            }
+        }
         'probe'  { return [pscustomobject]@{ ok = $true; reachable = ((Mock-Value 'PROBE' 'blocked') -eq 'reachable'); ip = '203.0.113.7'; port = 2222 } }
         'health' { return [pscustomobject]@{ ok = $true; server_time = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); tunnel_up = $true; rd_online = $true;
                    ctl_pubkeys = @('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUNDRYRUN pc-remote-ctl:dryrun'); client_ip = '203.0.113.7';
-                   direct_allow = @('198.51.100.7', 'not-an-ip', '999.1.1.1') } }
+                   direct_allow = @('198.51.100.7', 'not-an-ip', '999.1.1.1'); agent_latest = (Mock-Value 'AGENT_LATEST' $AgentVersion); agent_sha256 = ('0' * 64) } }
         default  { return [pscustomobject]@{ ok = $true; message = 'dry-run' } }
     }
 }
@@ -546,9 +598,11 @@ function Ask-Server($request, $body, $channel) {
     } 3 2 'HOST IDENTIFICATION|Permission denied|UNPROTECTED PRIVATE KEY|has expired')
 }
 
-# یک فایلِ دودویی (openssh-zip / rustdesk-exe) را از همان کانالِ SSH می‌گیرد و در $dest می‌ریزد (تا ۳ بار با backoff؛ خالی/کوچک = شکست). در dryrun فقط چاپ.
-function Fetch-FromServer($request, $dest, $channel) {
+# یک فایلِ دودویی (openssh-zip / rustdesk-exe / agent-ps1 / setup-bat) را از همان کانالِ SSH می‌گیرد و در $dest می‌ریزد (تا ۳ بار با backoff؛ خالی/کوچک = شکست؛ هر تلاش
+# حداکثر $timeoutSec ثانیه، پیش‌فرض ۶۰۰). در dryrun فقط چاپ.
+function Fetch-FromServer($request, $dest, $channel, $timeoutSec) {
     # خروجیِ ssh (stdout) مستقیم در فایل ریخته می‌شود
+    if (-not $timeoutSec) { $timeoutSec = 600 }
     if (-not $channel) { $channel = 'auto' }
     if ($channel -eq 'auto') { $channel = $(if (Node-Channel-Ready) { 'node' } else { 'invite' }) }
     $ssh = Find-Tool 'ssh.exe'
@@ -557,7 +611,12 @@ function Fetch-FromServer($request, $dest, $channel) {
     Invoke-Retry ('fetch ' + $request) {
         $madeKey = $false
         if ($channel -eq 'invite') { $madeKey = Use-InviteKey $true }
-        try { $null = Start-Process -FilePath $ssh -ArgumentList (Ssh-Args $request $channel) -NoNewWindow -Wait -RedirectStandardOutput $dest -RedirectStandardError ($dest + '.err') }
+        try {
+            # مهلت (v2.2): روی خطِ پرتلفات یک ssh ِ گیرکرده تا ۱۵ دقیقه (مهلتِ کارِ سلامت‌سنج) کلِ عامل را معطل می‌کرد؛ حالا پس از $timeoutSec ثانیه بسته و دوباره تلاش می‌شود
+            $fp = Start-Process -FilePath $ssh -ArgumentList (Ssh-Args $request $channel) -NoNewWindow -PassThru -RedirectStandardOutput $dest -RedirectStandardError ($dest + '.err')
+            $null = $fp.Handle
+            if (-not $fp.WaitForExit([int]$timeoutSec * 1000)) { try { $fp.Kill() } catch { }; throw ('the server did not finish sending ' + $request + ' within ' + $timeoutSec + ' s (the line is slow or lossy)') }
+        }
         finally { if ($madeKey) { Use-InviteKey $false } }
         $err = ''; if (Test-Path -LiteralPath ($dest + '.err')) { $err = [IO.File]::ReadAllText($dest + '.err') }
         Remove-Item -LiteralPath ($dest + '.err') -Force -ErrorAction SilentlyContinue
@@ -626,7 +685,21 @@ function Configured-Text($lines, $directPort) {
     return ((@($block) + @($keep)) -join "`n") + "`n"
 }
 
-# مرحلهٔ ۲: sshd_config را می‌نویسد و می‌سنجد (sshd -t)، پوستهٔ پیش‌فرض را PowerShell می‌کند، قاعدهٔ پورتِ ۲۲ را غیرفعال می‌کند و sshd را دوباره راه می‌اندازد.
+# آنچه Configure-Sshd عوض می‌کند و «remove» باید برگرداند را — فقط بارِ اول — در ssh-prior.json می‌نویسد: مقدارِ قبلیِ HKLM:\SOFTWARE\OpenSSH\DefaultShell (بود یا نه، و چه بود) و آیا
+# قاعدهٔ پیش‌فرضِ OpenSSH-Server-In-TCP روشن بود. (نصبِ قدیمیِ ۲.۱ که این فایل را نساخته بود: همان مقدارِ فعلی ثبت می‌شود؛ remove آن را همان‌طور می‌گذارد.)
+function Save-SshPrior {
+    $f = Join-Path $Root 'ssh-prior.json'
+    if ($DryRun) { Dry ('remember the current OpenSSH DefaultShell and the state of the rule OpenSSH-Server-In-TCP in ' + $f + ' (first time only), so that "remove" can put them back'); return }
+    if (Test-Path -LiteralPath $f) { return }
+    $had = $false; $val = ''
+    try { $v = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell; $had = $true; $val = [string]$v } catch { }
+    $fwEn = $null
+    try { $r = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction Stop; $fwEn = ([string]$r.Enabled -eq 'True') } catch { }
+    W-Text $f (@{ had_default_shell = $had; default_shell = $val; openssh_rule_was_enabled = $fwEn; at = (Get-Date).ToString('s') } | ConvertTo-Json -Compress) $Utf8
+}
+
+# مرحلهٔ ۲: sshd_config را می‌نویسد و می‌سنجد (sshd -t)، پوستهٔ پیش‌فرض را PowerShell می‌کند (در ssh-prior.json یادداشت می‌شود و در خلاصه/راهنما گفته می‌شود)،
+# قاعدهٔ پورتِ ۲۲ را غیرفعال می‌کند و sshd را دوباره راه می‌اندازد.
 function Configure-Sshd($directPort) {
     Inject-Throw 'PCR-E018' 'sshd_config check failed: /ProgramData/ssh/sshd_config line 3: Bad configuration option'
     if ($directPort -gt 0) { Say ('[2/9] OpenSSH server: 127.0.0.1 + the fixed-IP port ' + $directPort + ', keys only') }
@@ -634,7 +707,8 @@ function Configure-Sshd($directPort) {
     if ($DryRun) {
         Dry ('back up ' + $SshdConfig + ' once (.before-pc-remote)')
         Dry ('rewrite ' + $SshdConfig + ': our block first -> ListenAddress 127.0.0.1' + $(if ($directPort -gt 0) { ', ListenAddress 0.0.0.0:' + $directPort } else { '' }) + ', no passwords')
-        Dry 'registry HKLM:\SOFTWARE\OpenSSH DefaultShell = PowerShell'
+        Save-SshPrior
+        Dry 'registry HKLM:\SOFTWARE\OpenSSH DefaultShell = PowerShell (so remote commands are PowerShell, not cmd.exe)'
         Dry 'disable the stock firewall rule OpenSSH-Server-In-TCP (port 22 is not needed)'
         Svc 'Restart' 'sshd'
         return
@@ -648,26 +722,47 @@ function Configure-Sshd($directPort) {
         $r = Run-Native $sshd ('-t -f "{0}"' -f $SshdConfig) $null 30
         if ($r.Code -ne 0) { throw ('sshd_config check failed: ' + $r.Err + $r.Out) }
     }
+    Save-SshPrior
     New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
     New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
         -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Out-Null
     # چیزی بیرونِ این کامپیوتر گوش نمی‌دهد (مگر حالتِ IP ثابت که قاعدهٔ خودش را دارد)، پس قاعدهٔ پیش‌فرضِ پورتِ ۲۲ لازم نیست
-    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+    try { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule -ErrorAction SilentlyContinue } catch { Log 'WARN' ('could not disable the stock OpenSSH firewall rule: ' + $_.Exception.Message) }
     Restart-Service sshd -Force
 }
 
+# عکسِ Configured-Text: بلوکِ ما را برمی‌دارد و ListenAddress های «#PCR# »دار را به حالتِ اول برمی‌گرداند؛ بقیهٔ خطوط (ویرایش‌های خودِ مالک) دست‌نخورده می‌ماند.
+# برای «remove» تا sshd_config ِ این کامپیوتر به حالتِ پیش از PC Remote برگردد. خالص: ورودی آرایهٔ خطوط، خروجی متن.
+function Unconfigured-Text($lines) {
+    $keep = New-Object System.Collections.Generic.List[string]
+    $skip = $false
+    foreach ($ln in $lines) {
+        $t = $ln.Trim()
+        if ($t -eq $BlockBegin) { $skip = $true; continue }
+        if ($skip) { if ($t -eq $BlockEnd) { $skip = $false }; continue }
+        if ($ln.StartsWith('#PCR# ')) { $ln = $ln.Substring(6) }
+        $keep.Add($ln)
+    }
+    return ((@($keep)) -join "`n") + "`n"
+}
+
+# نسخهٔ قالبِ tunnel.cmd (در خطِ «rem» ِ دوم نوشته می‌شود؛ عاملِ تازه اگر tunnel.cmd ِ روی کامپیوتر این نسخه را نداشت آن را بازنویسی می‌کند).
+$TunnelCmdVersion = '2.2'
+
 # متنِ tunnel.cmd: حلقه‌ای که ssh -N -R را دائم بالا نگه می‌دارد (لاگِ چرخشی، ۱۶ ثانیه صبر بینِ تلاش‌ها).
+# v2.2: خطِ خانگیِ پرتلفات (≈۳۵٪ گمشدنِ بسته) نشست را با «Timeout, server ... not responding» می‌کشت؛ پس ServerAliveInterval=20 × CountMax=15 (۵ دقیقه) + TCPKeepAlive.
+# ورودی: مسیرِ ssh.exe و {host, port, tunnel_user}. خروجی: متنِ فایل (CRLF).
 function Tunnel-Cmd($ssh, $info) {
     # به‌جای `timeout` از `ping` استفاده شده: timeout.exe کنسول می‌خواهد و کارِ SYSTEM کنسول ندارد
     $lines = @(
         '@echo off',
-        'rem PC Remote tunnel - written by PC-Remote-Setup.bat; run by the task \PCRemote\PC Remote tunnel (SYSTEM)',
+        ('rem PC Remote tunnel (script v{0}) - written by PC-Remote-Setup.bat; run by the task \PCRemote\PC Remote tunnel (SYSTEM)' -f $TunnelCmdVersion),
         'setlocal',
         'set "D=%~dp0"',
         ':loop',
         'if exist "%D%tunnel.log" for %%A in ("%D%tunnel.log") do if %%~zA GTR 1000000 move /y "%D%tunnel.log" "%D%tunnel.prev.log" >nul',
         ('echo [%date% %time%] connecting to {0}>>"%D%tunnel.log"' -f $info.host),
-        ('"{0}" -N -T -p {4} -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=20 -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=%D%known_hosts" -i "%D%tunnel_key" -R 127.0.0.1:{1}:127.0.0.1:22 {2}@{3} >>"%D%tunnel.log" 2>&1' -f $ssh, $info.port, $info.tunnel_user, $info.host, $SshPort),
+        ('"{0}" -N -T -p {4} -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=15 -o TCPKeepAlive=yes -o ConnectTimeout=20 -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=%D%known_hosts" -i "%D%tunnel_key" -R 127.0.0.1:{1}:127.0.0.1:22 {2}@{3} >>"%D%tunnel.log" 2>&1' -f $ssh, $info.port, $info.tunnel_user, $info.host, $SshPort),
         'ping -n 16 127.0.0.1 >nul',
         'goto loop'
     )
@@ -694,29 +789,153 @@ function Register-TunnelTask {
     Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
 }
 
-# تونل را از نو راه می‌اندازد: فرایندهای ssh ِ تونل (فقط آن‌هایی که از PCRemote هستند) کشته می‌شوند و کار دوباره شروع می‌شود.
+# آیا این خطِ فرمانِ یک ssh.exe همان تونلِ «PC Remote» است؟ فقط وقتی: کلیدِ تونلِ ما (مسیرِ دقیقِ tunnel_key) با `-i` داده شده و یک `-R` دارد.
+# (v2.2: قبلاً هر ssh.exe ای که «PCRemote» در خطِ فرمانش بود کشته می‌شد؛ تونلِ پشتیبانِ خودِ مالک و نشست‌های دستیِ او هم می‌مُردند.) خالص و بی‌اثر.
+function Test-TunnelCmdline($cmd, $keyPath) {
+    $c = [string]$cmd
+    if (-not $c -or -not $keyPath) { return $false }
+    $k = [regex]::Escape([string]$keyPath)
+    return (($c -match ('(?i)(^|\s)-i\s+"?' + $k + '"?(\s|$)')) -and ($c -match '(^|\s)-R\s'))
+}
+
+# پردازه‌های ssh.exe ِ «خودِ تونلِ PC Remote» (Win32_Process با کلیدِ تونلِ ما). هیچ ssh.exe ِ دیگری برنمی‌گردد. خطا ⇒ آرایهٔ خالی.
+function Get-TunnelProcs {
+    $key = Join-Path $Root 'tunnel_key'
+    try { $all = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction Stop) } catch { return @() }
+    return @($all | Where-Object { Test-TunnelCmdline $_.CommandLine $key })
+}
+
+# مشخصاتِ پردازه‌های تونل: [{pid, age (ثانیه از شروع)، established (آیا یک اتصالِ TCP برقرار دارد؛ $null = نامعلوم)}].
+function Get-TunnelProcInfo {
+    $out = @()
+    if ($DryRun -or $env:PCR_TEST -eq '1') {         # آزمون: PCR_MOCK_PROCS = «تعداد:سن‌به‌ثانیه:برقرار(true|false)» مثلِ 1:600:true؛ بدونِ آن در dryrun هیچ پردازه‌ای نیست
+        $m = [string](Mock-Value 'PROCS' '')
+        if ($m -match '^(\d+):(\d+):(true|false)$') { for ($i = 0; $i -lt [int]$Matches[1]; $i++) { $out += [pscustomobject]@{ pid = (1000 + $i); age = [int]$Matches[2]; established = ($Matches[3] -eq 'true') } } }
+        return $out
+    }
+    foreach ($p in (Get-TunnelProcs)) {
+        $age = $null; try { $age = [int]((Get-Date) - $p.CreationDate).TotalSeconds } catch { }
+        $est = $null; try { $est = (@(Get-NetTCPConnection -OwningProcess $p.ProcessId -State Established -ErrorAction SilentlyContinue).Count -gt 0) } catch { }
+        $out += [pscustomobject]@{ pid = [int]$p.ProcessId; age = $age; established = $est }
+    }
+    return $out
+}
+
+# فقط پردازه‌های ssh ِ تونلِ خودِ PC Remote را می‌بندد (برمی‌گرداند چند تا). حلقهٔ tunnel.cmd بعد از ۱۶ ثانیه خودش دوباره وصل می‌کند.
+function Stop-TunnelProcs {
+    $n = 0
+    foreach ($p in (Get-TunnelProcs)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $n++ } catch { } }
+    return $n
+}
+
+# تونل را از نو راه می‌اندازد: فقط ssh ِ خودِ تونلِ PC Remote بسته می‌شود (نه هیچ ssh ِ دیگری) و کارِ زمان‌بندی‌شده دوباره شروع می‌شود.
 function Restart-Tunnel {
-    if ($DryRun) { Dry 'end the tunnel ssh process(es) of PCRemote and start the task again'; return }
-    Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'PCRemote' -and $_.CommandLine -match ' -R ' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($DryRun) { Dry 'end ONLY the ssh process(es) of the PC Remote tunnel (their command line holds our tunnel key; no other ssh.exe) and start the task again'; return }
+    [void](Stop-TunnelProcs)
     Start-Sleep -Seconds 2
     Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
 }
 
-# چرا تونل بالا نیامده؟ ← @{code; detail}: ته‌ِ tunnel.log را با فهرستِ خطا می‌خواند (کلید رد شد / کلیدِ سرور عوض شد / پورت اشغال / دسترسیِ کلید ...).
-# در آزمون با تزریقِ E023/E024/E025/E028 همان کد را با پیامِ نمونه می‌دهد. پیش‌فرض: PCR-E024 (نشستِ کهنه، شایع‌ترین).
+# فایلِ وضعیتِ تونل (tunnel-state.json): {stuck_runs, restarts, last_restart, last_ok} برای «صبر با backoff»؛ نبود/خراب ⇒ صفرها.
+function Tunnel-State-Load {
+    $s = @{ stuck_runs = 0; restarts = 0; last_restart = 0; last_ok = 0 }
+    $f = Join-Path $Root 'tunnel-state.json'
+    if (Test-Path -LiteralPath $f) {
+        try { $j = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; foreach ($k in @($s.Keys)) { if ($null -ne $j.$k) { $s[$k] = [long]$j.$k } } } catch { }
+    }
+    return $s
+}
+
+# وضعِ تونل را می‌نویسد (در dryrun فقط چاپ).
+function Tunnel-State-Save($st) {
+    W-Text (Join-Path $Root 'tunnel-state.json') ($st | ConvertTo-Json -Compress) $Utf8
+}
+
+# فاصلهٔ لازم (ثانیه) پیش از دوباره‌راه‌اندازیِ بعدیِ تونل: بعد از ۰ بار ⇒ ۰؛ بعد از ۱، ۲، ۳ و ۴+ بار ⇒ ۶۰۰، ۱۲۰۰، ۲۴۰۰، ۳۶۰۰ (حداکثر ۶۰ دقیقه). با هر «سالم»ی صفر می‌شود.
+function Tunnel-Backoff-Sec($restarts) {
+    if ([int]$restarts -le 0) { return 0 }
+    return [int][Math]::Min(3600, 600 * [Math]::Pow(2, [int]$restarts - 1))
+}
+
+# خطوطِ tunnel.log از «آخرین» خطِ «connecting to» به بعد (v2.2): خطوطِ قدیمیِ نشست‌های پیشین هرگز شمرده نمی‌شوند. اگر نشانه‌ای نبود همهٔ خطوط. خالص.
+function Tunnel-LogSegment($lines) {
+    $arr = @($lines | ForEach-Object { [string]$_ })
+    $idx = -1
+    for ($i = 0; $i -lt $arr.Count; $i++) { if ($arr[$i] -match 'connecting to ') { $idx = $i } }
+    if ($idx -lt 0) { return $arr }
+    if ($idx + 1 -ge $arr.Count) { return @() }
+    return @($arr[($idx + 1)..($arr.Count - 1)])
+}
+
+# حالتِ نشستِ فعلیِ تونل از روی خطوطِ آن (خروجیِ Tunnel-LogSegment): @{state; code; text}.
+#   quiet = هیچ خطی (ssh ِ -N سالم هیچ چیز نمی‌نویسد)، error = رد شدنِ کلید/کلیدِ سرور/دسترسیِ کلید (E023/E025/E028)، port-held = E024،
+#   ended = نشست تمام شد/وصل نشد (Timeout, server ... not responding، Connection closed/timed out ...؛ حلقه خودش دوباره وصل می‌کند). خالص.
+function Tunnel-LogState($segment) {
+    $text = ((@($segment) | Where-Object { $_ -and ([string]$_).Trim() }) -join "`n")
+    if (-not $text) { return @{ state = 'quiet'; code = ''; text = '' } }
+    $code = Err-Match $text ''
+    if ($code -in @('PCR-E023', 'PCR-E025', 'PCR-E028')) { return @{ state = 'error'; code = $code; text = $text } }
+    if ($code -eq 'PCR-E024') { return @{ state = 'port-held'; code = $code; text = $text } }
+    if (($code -eq 'PCR-E009') -or ($text -match 'Timeout, server .* not responding|client_loop|packet_write_wait|Broken pipe|Killed by signal|Network is unreachable|Could not resolve hostname')) { return @{ state = 'ended'; code = 'PCR-E009'; text = $text } }
+    return @{ state = 'quiet'; code = ''; text = $text }
+}
+
+# چرا تونل بالا نیامده؟ ← @{code; detail; state}: فقط خطوطِ tunnel.log **بعد از آخرین «connecting»** خوانده می‌شود (v2.2: خطوطِ کهنه PCR-E024 ِ دروغ می‌دادند و تونلِ سالم
+# هر ۵ دقیقه دوباره راه‌اندازی می‌شد). در آزمون با تزریقِ E023/E024/E025/E028 همان کد را با پیامِ نمونه می‌دهد.
 function Tunnel-Diagnose {
     $samples = @{ 'PCR-E023' = 'pcremote@server: Permission denied (publickey).'; 'PCR-E024' = 'Error: remote port forwarding failed for listen port 22301';
                   'PCR-E025' = 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!'; 'PCR-E028' = 'Load key: UNPROTECTED PRIVATE KEY FILE! Permissions are too open' }
-    foreach ($c in $samples.Keys) { if (Test-Inject $c) { return @{ code = $c; detail = $samples[$c] } } }
-    $tail = Tail-File (Join-Path $Root 'tunnel.log') 15
-    return @{ code = (Err-Match $tail 'PCR-E024'); detail = $tail }
+    foreach ($c in $samples.Keys) { if (Test-Inject $c) { return @{ code = $c; detail = $samples[$c]; state = $(if ($c -eq 'PCR-E024') { 'port-held' } else { 'error' }) } } }
+    $seg = Tunnel-LogSegment ((Tail-File (Join-Path $Root 'tunnel.log') 80) -split "`n")
+    $st = Tunnel-LogState $seg
+    return @{ code = $st.code; detail = $st.text; state = $st.state }
+}
+
+# تصمیمِ عامل دربارهٔ تونل (خالص؛ آزمونِ واحد دارد). ورودی $in: server_ok (ping به سرور جواب داد)، check_ok، check_msg، procs (تعدادِ ssh ِ خودمان)،
+# proc_age (ثانیه از شروعِ جوان‌ترین)، established ($true/$false/$null)، log_state و log_code (Tunnel-LogState)، now (epoch). $st: stuck_runs، restarts، last_restart.
+# خروجی: @{kind; action; code; note; state}.
+#   kind: healthy | line-down (خط/سرور در دسترس نیست: چیزی برای تعمیر نیست) | login (تونل بالاست ولی ورودِ مدیر نه) | no-process | error (کلید/دسترسی؛ تعمیرِ خودش) |
+#         port-held | session-ended | connecting | stuck (ssh هست و جوان نیست و اتصال دارد ولی سرور نمی‌رسد)
+#   action: none | start-task | restart-own (فقط ssh ِ خودمان؛ با backoff) | fix-code
+# «تونلِ سالمِ جاری هرگز دوباره راه‌اندازی نمی‌شود»: restart-own فقط برای kind=stuck، بعد از دو بررسیِ پیاپی، و با فاصلهٔ ۱۰/۲۰/۴۰/۶۰ دقیقه.
+function Tunnel-Plan($in, $st) {
+    $new = @{ stuck_runs = [long]$st.stuck_runs; restarts = [long]$st.restarts; last_restart = [long]$st.last_restart; last_ok = [long]$st.last_ok }
+    $r = @{ kind = ''; action = 'none'; code = ''; note = ''; state = $new }
+    if ($in.check_ok) { $new.stuck_runs = 0; $new.restarts = 0; $new.last_ok = [long]$in.now; $r.kind = 'healthy'; return $r }
+    if (-not $in.server_ok) {
+        $new.stuck_runs = 0; $r.kind = 'line-down'; $r.code = 'PCR-E009'
+        $r.note = 'the line to the server is down (no answer from the server at all): nothing to repair on this computer; the tunnel reconnects by itself when the line is back'
+        if ([int]$in.procs -eq 0) { $r.action = 'start-task' }
+        return $r
+    }
+    if ([string]$in.check_msg -match 'login through the tunnel failed') { $new.stuck_runs = 0; $r.kind = 'login'; $r.code = 'PCR-E026'; $r.note = [string]$in.check_msg; return $r }
+    if ([int]$in.procs -eq 0) { $new.stuck_runs = 0; $r.kind = 'no-process'; $r.action = 'start-task'; $r.code = 'PCR-E029'; $r.note = 'the tunnel process is not running: the task is started'; return $r }
+    if ($in.log_state -eq 'error') { $new.stuck_runs = 0; $r.kind = 'error'; $r.action = 'fix-code'; $r.code = [string]$in.log_code; $r.note = 'the tunnel log shows ' + $in.log_code; return $r }
+    if ($in.log_state -eq 'port-held') { $new.stuck_runs = 0; $r.kind = 'port-held'; $r.code = 'PCR-E024'; $r.note = 'the server still holds the previous session of this computer; it is cleared by the server and the tunnel retries by itself'; return $r }
+    if ($in.log_state -eq 'ended') { $new.stuck_runs = 0; $r.kind = 'session-ended'; $r.code = 'PCR-E029'; $r.note = 'the tunnel session ended (lossy line); the loop reconnects by itself within about 16 seconds'; return $r }
+    if (($null -ne $in.proc_age -and [int]$in.proc_age -lt 180) -or ($in.established -eq $false)) { $new.stuck_runs = 0; $r.kind = 'connecting'; $r.code = 'PCR-E029'; $r.note = 'the tunnel process is still connecting'; return $r }
+    $new.stuck_runs++
+    $r.kind = 'stuck'; $r.code = 'PCR-E029'
+    $r.note = 'the tunnel process is running but the server cannot reach this computer through it (check ' + $new.stuck_runs + ')'
+    if ($new.stuck_runs -ge 2) {
+        $need = Tunnel-Backoff-Sec $new.restarts
+        $since = [long]$in.now - [long]$new.last_restart
+        if ($since -ge $need) {
+            $r.action = 'restart-own'; $new.restarts++; $new.last_restart = [long]$in.now; $new.stuck_runs = 0
+            $r.note += '; restarting only our own ssh process (restart #' + $new.restarts + '; next one not before ' + [int](Tunnel-Backoff-Sec $new.restarts) + ' s)'
+        } else { $r.note += '; waiting: the next restart is allowed in ' + [int]($need - $since) + ' s (backoff)' }
+    }
+    return $r
 }
 
 # مرحلهٔ ۶ب: منتظر می‌ماند تا سرور بتواند از راهِ تونل وارد شود (`check`؛ اول با کانالِ کامپیوتر، اگر سرور قدیمی بود با دعوت). تا $secs ثانیه.
 # موفق ⇒ $true؛ نشد ⇒ استثنایی با کدِ درست (از روی لاگِ تونل) تا Run-Step خطای فارسی نشان دهد.
 function Wait-TunnelUp($name, $secs) {
-    if ($DryRun) { Dry 'wait up to 60 s for the server''s «check» to succeed'; Inject-Throw 'PCR-E026' 'login through the tunnel failed: Permission denied'; $d = Tunnel-Diagnose; if ((Test-Inject 'PCR-E023') -or (Test-Inject 'PCR-E024') -or (Test-Inject 'PCR-E025') -or (Test-Inject 'PCR-E028')) { throw $d.detail }; return $true }
+    if ($DryRun) {
+        Dry 'wait up to 60 s for the server''s «check» to succeed'; Inject-Throw 'PCR-E026' 'login through the tunnel failed: Permission denied'
+        Inject-Throw 'PCR-E029' 'the tunnel process is running but the server cannot reach this computer through it (dry-run injection)'
+        $d = Tunnel-Diagnose; if ((Test-Inject 'PCR-E023') -or (Test-Inject 'PCR-E024') -or (Test-Inject 'PCR-E025') -or (Test-Inject 'PCR-E028')) { throw $d.detail }; return $true
+    }
     $st = $null
     for ($i = 0; $i -lt [Math]::Ceiling($secs / 5); $i++) {
         Start-Sleep -Seconds 5
@@ -724,9 +943,11 @@ function Wait-TunnelUp($name, $secs) {
         if ($st.ok) { return $true }
         if ($i -eq 3 -or $i -eq 8) { Say ('  still waiting: ' + $st.message) }
     }
+    if (([string]$st.message) -match 'login through the tunnel failed') { throw ('login through the tunnel failed: ' + $st.message) }
     $d = Tunnel-Diagnose
-    if ($d.code -eq 'PCR-E024' -and ([string]$st.message) -match 'login through the tunnel failed') { throw ('login through the tunnel failed: ' + $st.message) }
-    throw ($d.detail + ' (' + $st.message + ')')
+    if ($d.state -in @('error', 'port-held')) { throw ($d.detail + ' (' + $st.message + ')') }
+    if ($d.state -eq 'ended') { throw ('the tunnel session ended before it came up (the line to the server is unstable): ' + $d.detail + ' (' + $st.message + ')  ' + 'the tunnel process is running but the server cannot reach this computer through it yet') }
+    throw ('the tunnel process is running but the server cannot reach this computer through it (' + $st.message + ')')
 }
 
 # ---------------------------------------------------------------- RustDesk (تصویرِ گرافیکی) ------------------------------------
@@ -918,6 +1139,7 @@ function Detect-Ip($port) {
     Say '[8/9] is this computer''s public IP reachable from the internet? (a short test with a temporary listener)'
     if ($DryRun) {
         Dry ('open a temporary listener on TCP ' + $port + ' for at most 25 s (firewall rule ' + $FwProbe + ' only for the server''s address), ask the server to connect to our public IP, then remove both')
+        [void](Open-ProbeRule $port '')
         $r = Ask-Server 'probe' @{ port = $port; nonce = 'dryrunnonce01' } 'auto'
         return @{ reachable = [bool]$r.reachable; ip = [string]$r.ip; port = $port }
     }
@@ -926,7 +1148,7 @@ function Detect-Ip($port) {
     $ps = $null; $handle = $null
     try {
         $from = $(if ($HostName -match '^[0-9.]+$') { $HostName } else { '' })
-        Fw-Rule $FwProbe 'PC Remote - temporary reachability test' $port $from
+        [void](Open-ProbeRule $port $from)
         $ps = [powershell]::Create()
         [void]$ps.AddScript({ param($p, $b)
             $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, [int]$p)
@@ -954,6 +1176,7 @@ function Apply-Direct($dSsh, $dRd, $dFrom) {
     # $dFrom اگر داده شود)؛ دسترسیِ مستقیمِ RustDesk روی $dRd. ۰ = خاموش. به سرور خبر می‌دهد تا `pc NAME` مستقیم برود.
     try {
         Inject-Throw 'PCR-E040' 'New-NetFirewallRule : the firewall rule could not be created'
+        if ([int]$dSsh -gt 0 -or [int]$dRd -gt 0) { Require-Firewall }
         $s0 = Get-Settings
         $s0.direct_ssh = [int]$dSsh; $s0.direct_rd = [int]$dRd; $s0.allow_from = [string]$dFrom
         $s0.allow_ctl = (Direct-Allow-Ctl $dFrom); if (-not $s0.allow_ctl) { $s0.allow_extra = '' }          # فهرستِ پیش‌فرض (فقط سرور) بعداً با نشانیِ رایانه‌های مالک گسترش می‌یابد
@@ -1024,7 +1247,11 @@ function Collect-Diagnostics {
     foreach ($n in @($TaskName, $HealthTaskName)) { try { $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $n -ErrorAction Stop; $tasks[$n] = [string]$t.State } catch { $tasks[$n] = 'missing' } }
     $d.tasks = $tasks
     try { $d.sshd_listening_127 = (Test-Tcp '127.0.0.1' 22 800) } catch { }
-    try { $d.tunnel_process = [bool](Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | Where-Object { $_.CommandLine -match 'PCRemote' -and $_.CommandLine -match ' -R ' }) } catch { }
+    try { $d.tunnel_process = (@(Get-TunnelProcs).Count -gt 0) } catch { }
+    try { $d.tunnel_state = Tunnel-State-Load } catch { }
+    try { $d.default_shell = [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell } catch { $d.default_shell = '(not set)' }
+    # RustDesk ِ نصب‌کننده ممکن است قاعدهٔ فایروالِ ورودیِ خودش را بسازد؛ برای سنجیدنِ «هیچ پورتی باز نمی‌شود»
+    try { $d.firewall_rustdesk_rules = @(Get-NetFirewallApplicationFilter -ErrorAction Stop | Where-Object { [string]$_.Program -match 'rustdesk' } | ForEach-Object { [string]$_.Program }) } catch { $d.firewall_rustdesk_rules = '(not readable: the firewall service may be off)' }
     $ni = Node-Info; if ($ni) { $d.node = @{ name = [string]$ni.name; port = $ni.port; user = [string]$ni.user } }
     $st = Get-Settings; $d.direct = @{ ssh = $st.direct_ssh; rd = $st.direct_rd; from = $st.allow_from }
     $ri = Rd-Info; if ($ri) { $d.rustdesk = @{ id = [string]$ri.id; version = [string]$ri.version } }
@@ -1040,7 +1267,7 @@ function Send-Diag($kind) {
         $logText = $(if ($script:LogFile -and (Test-Path -LiteralPath $script:LogFile)) { Tail-File $script:LogFile 300 } else { Log-Text 300 })
         $body = @{ kind = $kind; computer = $env:COMPUTERNAME; log = $logText; diagnostics = (Collect-Diagnostics); last_error = $script:LastError }
         $r = Ask-Server 'diag' $body 'auto'
-        if ($r.ok) { Say ('    the log and diagnostics were sent to the server (' + $r.stored + ')') }
+        if ($r.ok) { Say ('    the log and diagnostics were sent to the server' + $(if ($r.stored) { ' (' + $r.stored + ')' } else { '' })) }
         return [bool]$r.ok
     } catch {
         [void](Report-Error 'PCR-E060' $_.Exception.Message 'sending the log to the server')
@@ -1078,6 +1305,96 @@ function Sync-DirectAllow($ips) {
     if ($s.direct_ssh -gt 0) { Fw-Rule $FwSsh 'PC Remote - direct SSH (keys only)' $s.direct_ssh $from }
     if ($s.direct_rd -gt 0) { Fw-Rule $FwRd 'PC Remote - RustDesk direct IP' $s.direct_rd $from }
     return $true
+}
+
+# «2.1.0» ← [version] (بخشِ ناعددی صفر؛ نامعتبر ⇒ 0.0). خالص؛ برای مقایسهٔ نسخهٔ عامل.
+function Parse-Version($v) {
+    $p = @(([string]$v).Split('.') | ForEach-Object { if ($_ -match '^\d+') { [int]$Matches[0] } else { 0 } })
+    while ($p.Count -lt 3) { $p += 0 }
+    return (New-Object Version($p[0], $p[1], $p[2]))
+}
+
+# آیا نسخهٔ سرور ($latest) از نسخهٔ این عامل جدیدتر است؟ (هرگز پایین‌آوردنِ نسخه نه.) خالص.
+function Agent-Update-Needed($latest) {
+    if (-not $latest) { return $false }
+    return ((Parse-Version $latest) -gt (Parse-Version $AgentVersion))
+}
+
+# نسخهٔ تازهٔ عامل را از سرور (کانالِ کامپیوتر، `agent-ps1`) می‌گیرد، SHA-256 را با مقدارِ سرور می‌سنجد، با «selfcheck» (بی‌اثر) می‌آزماید که PowerShell ِ همین کامپیوتر آن را
+# می‌خواند، نسخهٔ قبلی را به agent.prev.ps1 پشتیبان می‌کند و agent.ps1 را جایگزین می‌کند (اثر از اجرای بعدیِ ۵ دقیقه‌ای). هر مرحله شکست بخورد agent.ps1 دست‌نخورده می‌ماند و فایلِ
+# موقت پاک می‌شود (PCR-E062). فایلِ `no-auto-update` در پوشهٔ برنامه آن را خاموش می‌کند. برمی‌گرداند آیا جایگزین شد.
+function Update-Agent($latest, $sha) {
+    Inject-Throw 'PCR-E062' 'agent update failed: the new agent did not arrive'
+    if ($DryRun) { Dry ('fetch the newer agent ' + $latest + ' from the server (node channel, request agent-ps1), check SHA-256 and "selfcheck", keep agent.prev.ps1, replace ' + $AgentFile); return $true }
+    if (Test-Path -LiteralPath (Join-Path $Root 'no-auto-update')) { return $false }
+    $new = Join-Path $Root 'agent-pull.ps1'
+    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    try {
+        Fetch-FromServer 'agent-ps1' $new 'node' 120
+        $h = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash
+        if ($sha -and ($h -ne ([string]$sha).ToUpper())) { throw ('agent update failed: SHA-256 does not match (' + $h + ')') }
+        $r = Run-Native (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" selfcheck' -f $new) $null 90
+        if (([string]$r.Out) -notmatch ('PCR-SELFCHECK-OK ' + [regex]::Escape([string]$latest))) { throw ('agent update failed: selfcheck did not pass: ' + (([string]$r.Out + ' ' + [string]$r.Err).Trim())) }
+        if (Test-Path -LiteralPath $AgentFile) { Copy-Item -LiteralPath $AgentFile -Destination (Join-Path $Root 'agent.prev.ps1') -Force }
+        Move-Item -LiteralPath $new -Destination $AgentFile -Force
+        Lock-Down $AgentFile
+        return $true
+    } catch {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+# نسخهٔ PC-Remote-Setup.bat روی دسکتاپِ عمومی (پوشهٔ «PC Remote»؛ پنل و «بررسی و تعمیر» از آن اجرا می‌شود) را هم با نسخهٔ تازه (بدونِ کلیدِ دعوت) از سرور تازه می‌کند.
+# فقط اگر آن پوشه هست؛ فایل پیش از جایگزینی با تجزیه‌گرِ PowerShell سنجیده می‌شود. خطا بی‌صدا ثبت می‌شود (مهم نیست). برمی‌گرداند آیا عوض شد.
+function Update-DesktopCopy($latest) {
+    $dst = Join-Path $env:PUBLIC 'Desktop\PC Remote\PC-Remote-Setup.bat'
+    if ($DryRun) { Dry ('refresh ' + $dst + ' (setup file without the invitation) from the server if it exists'); return $true }
+    if (-not (Test-Path -LiteralPath $dst)) { return $false }
+    $tmp = Join-Path $Root 'setup-pull.bat'
+    try {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Fetch-FromServer 'setup-bat' $tmp 'node' 120
+        $text = [IO.File]::ReadAllText($tmp)
+        $i = $text.IndexOf('#<PS1' + '>')
+        if ($i -lt 0 -or $text -notmatch ("\`$AgentVersion = '" + [regex]::Escape([string]$latest) + "'")) { throw 'the setup file from the server is not the expected version' }
+        $errs = $null; $tok = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($text.Substring($i), [ref]$tok, [ref]$errs)
+        if ($errs -and $errs.Count) { throw 'the setup file from the server does not parse' }
+        [IO.File]::WriteAllText($dst, $text, $Utf8)
+        return $true
+    } catch { Log 'WARN' ('could not refresh the desktop copy of the setup file: ' + $_.Exception.Message); return $false }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+# tunnel.cmd ِ روی کامپیوتر (نسخهٔ ۲.۱: ServerAliveCountMax=3 که روی خطِ پرتلفات نشست را می‌کشت) را با قالبِ تازه بازنویسی می‌کند (فقط اگر نسخه‌اش قدیمی است؛ پورت/کاربر/سرور و مسیرِ
+# ssh از همان فایل خوانده می‌شود). cmd.exe فایلِ در حالِ اجرا را با «آفست» می‌خواند، پس جایگزینی زیرِ پای حلقه آن را خراب می‌کرد: اول کارِ تونل و فقط ssh ِ خودمان بسته می‌شود، بعد
+# فایل نوشته می‌شود، بعد کار دوباره شروع می‌شود. برمی‌گرداند آیا بازنویسی شد. فایلِ ناآشنا (قالبِ دیگر) دست نمی‌خورد.
+function Update-TunnelCmd {
+    $f = Join-Path $Root 'tunnel.cmd'
+    if (-not (Test-Path -LiteralPath $f)) { return $false }
+    $cur = [IO.File]::ReadAllText($f)
+    if ($cur -match ('script v' + [regex]::Escape($TunnelCmdVersion) + '\b')) { return $false }
+    $m = [regex]::Match($cur, '-R 127\.0\.0\.1:(\d+):127\.0\.0\.1:22 (\S+)@(\S+) >>')
+    $sm = [regex]::Match($cur, '(?m)^"([^"\r\n]+ssh\.exe)"')
+    if (-not $m.Success -or -not $sm.Success) { return $false }
+    $info = [pscustomobject]@{ host = $m.Groups[3].Value; port = $m.Groups[1].Value; tunnel_user = $m.Groups[2].Value }
+    $new = Tunnel-Cmd $sm.Groups[1].Value $info
+    if ($DryRun) { Dry ('rewrite ' + $f + ' (script v' + $TunnelCmdVersion + ': keep-alives that tolerate a lossy line): stop our tunnel task and our own ssh process, write, start the task again'); return $true }
+    Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
+    [void](Stop-TunnelProcs)
+    Start-Sleep -Seconds 1
+    [IO.File]::WriteAllText($f, $new, [Text.Encoding]::ASCII)
+    Lock-Down $f
+    if (-not [bool]((Get-Settings).autostart_off)) { Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
+    return $true
+}
+
+# پیامِ خطای «ورودِ مدیر از راهِ تونل شکست خورد» را به دو نوع تقسیم می‌کند: auth (کلید/دسترسیِ واقعی: Permission denied ...) یا transport (مهلت/reset/بنر؛ یعنی خطِ پرتلفات). خالص.
+# فقط auth با «بازنویسیِ sshd» تعمیر می‌شود؛ transport را عامل تعمیر نمی‌کند (راه‌اندازیِ دوبارهٔ sshd نشست‌های زندهٔ مالک را می‌کشت و فایده‌ای نداشت).
+function Login-Failure-Kind($msg) {
+    if ([string]$msg -match 'Permission denied|publickey|Authentication failed|authentication failure|Too many authentication') { return 'auth' }
+    return 'transport'
 }
 
 # فایلِ agent.ps1 را می‌سازد: همین برنامه (بخشِ PowerShell)، بدونِ کلیدِ دعوت، با سرآیندِ ورودیِ خطِ فرمان. با BOM ِ UTF-8 (PowerShell 5.1 بی‌BOM را ANSI می‌خواند و
@@ -1176,7 +1493,7 @@ function Run-Health($interactive, $noDiag) {
     $sshdOk = [bool]($DryRun -and -not (Test-Inject 'PCR-E019')) -or [bool]($svc -and $svc.Status -eq 'Running' -and (Test-Tcp '127.0.0.1' 22 1500))
     [void](Chk 'sshd' $sshdOk 'PCR-E019' $(if ($DryRun) { 'dry-run: not measured' } elseif ($svc) { 'service ' + $svc.Status + ', 127.0.0.1:22 ' + $(if ($sshdOk) { 'answers' } else { 'silent' }) } else { 'not installed' }))
 
-    # ۳) کارِ تونل و فرایندِ ssh
+    # ۳) کارِ تونل و فرایندِ ssh ِ «خودِ PC Remote» (فقط ssh.exe هایی که کلیدِ تونلِ ما را دارند؛ هیچ ssh ِ دیگری شمرده یا کشته نمی‌شود)
     $htask = $null; $ttask = $null
     try { $ttask = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
     try { $htask = Get-ScheduledTask -TaskPath $TaskPath -TaskName $HealthTaskName -ErrorAction SilentlyContinue } catch { }
@@ -1185,34 +1502,55 @@ function Run-Health($interactive, $noDiag) {
         if ((Test-Path -LiteralPath (Join-Path $Root 'tunnel.cmd')) -or $DryRun) { [void](Apply-Fix $o); Repaired 'the tunnel task was created again' }
     }
     $userOff = [bool]$set.autostart_off
-    $proc = $null; try { $proc = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -match 'PCRemote' -and $_.CommandLine -match ' -R ' }) } catch { $proc = @() }
-    if ($proc.Count -eq 0 -and -not $userOff -and -not $DryRun) {
+    # tunnel.cmd ِ نسخهٔ ۲.۱ ← نسخهٔ ۲.۲ (keep-aliveِ مناسبِ خطِ پرتلفات)؛ فقط یک بار و فقط با بستنِ ssh ِ خودمان
+    try { if (Update-TunnelCmd) { Repaired ('tunnel.cmd was rewritten (v' + $TunnelCmdVersion + ': keep-alives that tolerate a lossy line); only our own tunnel process was restarted, once') } } catch { Log 'WARN' ('tunnel.cmd update failed: ' + $_.Exception.Message) }
+    $procInfo = @(Get-TunnelProcInfo)
+    if ($procInfo.Count -eq 0 -and -not $userOff -and -not $DryRun) {
         Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; Start-Sleep -Seconds 6; Repaired 'the tunnel task was started'
-        try { $proc = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | Where-Object { $_.CommandLine -match 'PCRemote' -and $_.CommandLine -match ' -R ' }) } catch { }
+        $procInfo = @(Get-TunnelProcInfo)
     }
-    [void](Chk 'tunnel_process' ($DryRun -or $userOff -or $proc.Count -gt 0) 'PCR-E024' $(if ($DryRun) { 'dry-run: not measured' } elseif ($userOff) { 'switched off by the user (auto-start unchecked)' } else { 'ssh processes: ' + $proc.Count }))
+    [void](Chk 'tunnel_process' ($DryRun -or $userOff -or $procInfo.Count -gt 0) 'PCR-E024' $(if ($DryRun) { 'dry-run: not measured' } elseif ($userOff) { 'switched off by the user (auto-start unchecked)' } else { 'PC Remote tunnel processes: ' + $procInfo.Count }))
 
-    # ۴) سرور از راهِ تونل وارد می‌شود؟ (check) + گزارشِ سلامت (health)
-    $tunnelOk = $false; $replyH = $null
+    # ۴) سرور از راهِ تونل وارد می‌شود؟ (check) + گزارشِ سلامت (health). تصمیمِ «چه کنیم» با Tunnel-Plan (v2.2): فرقِ «خط قطع است» با «تونل گیرکرده»، و دوباره‌راه‌اندازیِ فقط-ssh-ِ-خودمان با backoff.
+    $tunnelOk = $false; $replyH = $null; $pendingUpdate = $null
     if ($serverOk -and -not $userOff) {
         try {
             $ck = Ask-Server 'check' @{ name = [string]$ni.name } 'node'
             $tunnelOk = [bool]$ck.ok
-            if ($tunnelOk) { [void](Chk 'tunnel' $true '' 'the server reaches this computer through the tunnel'); [void](Chk 'admin_login' $true '' 'the administrator can log in') }
-            else {
+            $tst = Tunnel-State-Load
+            if ($tunnelOk) {
+                [void](Chk 'tunnel' $true '' 'the server reaches this computer through the tunnel'); [void](Chk 'admin_login' $true '' 'the administrator can log in')
+                $pl = Tunnel-Plan @{ check_ok = $true; server_ok = $true; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } $tst
+                Tunnel-State-Save $pl.state
+            } else {
                 $msg = [string]$ck.message
-                if ($msg -match 'login through the tunnel failed') {
+                $young = $null; $est = $null
+                if ($procInfo.Count -gt 0) { $ages = @($procInfo | Where-Object { $null -ne $_.age } | ForEach-Object { [int]$_.age }); if ($ages.Count) { $young = ($ages | Measure-Object -Minimum).Minimum }; $est = [bool]@($procInfo | Where-Object { $_.established -ne $false }).Count }
+                $ld = Tunnel-Diagnose
+                $pl = Tunnel-Plan @{ check_ok = $false; server_ok = $true; check_msg = $msg; procs = $procInfo.Count; proc_age = $young; established = $est; log_state = $ld.state; log_code = $ld.code; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } $tst
+                Tunnel-State-Save $pl.state
+                if ($pl.kind -eq 'login') {
                     [void](Chk 'tunnel' $true '' 'the tunnel is up'); [void](Chk 'admin_login' $false 'PCR-E026' $msg)
-                    $o = Report-Error 'PCR-E026' $msg 'agent: administrator login'; if ($o.auto) { [void](Apply-Fix $o); Repaired 'administrator keys and permissions were rewritten' }
+                    if ((Login-Failure-Kind $msg) -eq 'auth') {
+                        $o = Report-Error 'PCR-E026' $msg 'agent: administrator login'; if ($o.auto) { [void](Apply-Fix $o); Repaired 'administrator keys and permissions were rewritten' }
+                    } else { [void](Report-Error 'PCR-E029' ('the server could not log in through the tunnel just now (line trouble, not a key problem; nothing is repaired): ' + $msg) 'agent: administrator login') }
                 } else {
-                    $d = Tunnel-Diagnose
-                    [void](Chk 'tunnel' $false $d.code $msg)
-                    $o = Report-Error $d.code ($d.detail + ' | ' + $msg) 'agent: tunnel'
-                    if ($o.auto -and (Apply-Fix $o)) { Repaired ('tunnel fix: ' + $o.fix) }
+                    [void](Chk 'tunnel' $false $pl.code $pl.note)
+                    $o = Report-Error $pl.code ($pl.note + ' | ' + $msg + $(if ($ld.detail -and $pl.kind -ne 'line-down') { ' | log: ' + $ld.detail } else { '' })) 'agent: tunnel'
+                    switch ($pl.action) {
+                        'start-task'  { if (-not $DryRun) { Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }; Repaired 'the tunnel task was started' }
+                        'restart-own' { Restart-Tunnel; Repaired ('only the PC Remote tunnel process was restarted (it was stuck; restart #' + $pl.state.restarts + ')') }
+                        'fix-code'    { if ($o.auto -and (Apply-Fix $o)) { Repaired ('tunnel fix: ' + $o.fix) } }
+                    }
                 }
             }
         } catch { $m = $_.Exception.Message; [void](Chk 'tunnel' $false (Err-Match $m 'PCR-E023') $m); [void](Report-Error (Err-Match $m 'PCR-E023') $m 'agent: tunnel check') }
-    } elseif (-not $serverOk) { [void](Chk 'tunnel' $false 'PCR-E009' 'the server cannot be reached from this computer') }
+    } elseif (-not $serverOk) {
+        $pl = Tunnel-Plan @{ check_ok = $false; server_ok = $false; procs = $procInfo.Count; now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } (Tunnel-State-Load)
+        Tunnel-State-Save $pl.state
+        [void](Chk 'tunnel' $false 'PCR-E009' $pl.note)          # خط قطع است: هیچ‌چیزی را دوباره راه نمی‌اندازیم (فقط اگر ssh ِ تونل اصلاً نیست کار را شروع می‌کنیم)
+        if ($pl.action -eq 'start-task' -and -not $DryRun -and -not $userOff) { Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue; Repaired 'the tunnel task was started (it had no process)' }
+    }
 
     # ۵) RustDesk
     $ri = Rd-Info; $rdId = ''
@@ -1256,6 +1594,7 @@ function Run-Health($interactive, $noDiag) {
             $replyH = Ask-Server 'health' $body 'node'
             if ($replyH.ok) {
                 Say ('    reported to the server (tunnel_up=' + $replyH.tunnel_up + ', rd_online=' + $replyH.rd_online + ')')
+                if ((Test-Inject 'PCR-E062') -or (Agent-Update-Needed ([string]$replyH.agent_latest))) { $pendingUpdate = @{ latest = [string]$replyH.agent_latest; sha = [string]$replyH.agent_sha256 } }     # انجامش آخرِ کار است (پایین)
                 if (Sync-CtlKeys @($replyH.ctl_pubkeys)) { Repaired 'the owner''s controller keys were updated from the server' }
                 if (Sync-DirectAllow @($replyH.direct_allow)) { Repaired ('the fixed-IP firewall now also allows the owner''s computer: ' + (Get-Settings).allow_extra) }
                 if ($replyH.rd -and $replyH.rd.key -and $RdKey -and ([string]$replyH.rd.key -ne (Rd-Server).key -or [int]$replyH.rd.port -ne (Rd-Server).port -or [string]$replyH.rd.host -ne (Rd-Server).host)) {
@@ -1274,11 +1613,26 @@ function Run-Health($interactive, $noDiag) {
             }
         } catch { [void](Report-Error 'PCR-E060' $_.Exception.Message 'agent: report to the server') }
     }
+    # ۸ب) به‌روزرسانیِ خودکارِ عامل (v2.2) — آخرِ همهٔ کارها، تا اگر خطِ پرتلفات گرفتنِ فایل را کند کرد، گزارش و تعمیرهای بالا انجام شده باشند.
+    #     فقط agent.ps1: SHA-256 + selfcheck + پشتیبان؛ شکست ⇒ PCR-E062 و فایلِ فعلی می‌ماند. اثرش از اجرای بعدیِ ۵ دقیقه‌ای است.
+    if ($pendingUpdate) {
+        try {
+            if (Update-Agent $pendingUpdate.latest $pendingUpdate.sha) {
+                Repaired ('the agent was updated ' + $AgentVersion + ' -> ' + $pendingUpdate.latest + ' (active from the next run); a copy of the old one is agent.prev.ps1')
+                [void](Update-DesktopCopy $pendingUpdate.latest)
+            }
+        } catch { [void](Report-Error 'PCR-E062' $_.Exception.Message 'agent: self-update') }
+        if ($script:LastError -and (-not $leNow -or [string]$script:LastError.at -ne [string]$leNow.at)) { $leNow = $script:LastError }
+    }
     # ۹) وضع را برای بارِ بعد و برای پنل نگه می‌دارد؛ اگر خطای تازه‌ای هست، لاگ و عیب‌یابی را هم می‌فرستد
     $stat = @{ at = (Get-Date).ToString('s'); ok = $allOk; checks = $script:Checks; last_error = $leNow; repairs = @($script:Repairs); agent_version = $AgentVersion; server_reached = $serverOk }
     $newErr = ($leNow -and (-not $prev -or -not $prev.last_error -or [string]$prev.last_error.at -ne [string]$leNow.at))
+    # همان خطا (همان کد) حداکثر ساعتی یک بار لاگ می‌فرستد (روی خطِ پرتلفات هر ۵ دقیقه ۳۰ کیلوبایت لاگ فرستادنِ تکراری بی‌فایده بود)
+    $sendIt = $newErr
+    if ($newErr -and $prev -and $prev.diag_at -and ([string]$prev.diag_code -eq [string]$leNow.code)) { try { if (((Get-Date) - [datetime]$prev.diag_at).TotalMinutes -lt 60) { $sendIt = $false } } catch { } }
+    if ($sendIt) { $stat.diag_at = $stat.at; $stat.diag_code = [string]$leNow.code } elseif ($prev) { $stat.diag_at = [string]$prev.diag_at; $stat.diag_code = [string]$prev.diag_code }
     W-Text $sp ($stat | ConvertTo-Json -Compress -Depth 6) $Utf8
-    if ($serverOk -and -not $noDiag -and ($newErr -or $env:PCR_FORCE_DIAG -eq '1')) { [void](Send-Diag 'agent') }
+    if ($serverOk -and -not $noDiag -and ($sendIt -or $env:PCR_FORCE_DIAG -eq '1')) { [void](Send-Diag 'agent') }
     Say ('health: ' + $(if ($allOk) { 'everything is fine' } else { 'something is still wrong (see above)' }))
     if ($interactive -and (Can-Ask)) { Show-HealthResult $allOk }
     return $(if ($allOk) { 0 } else { 2 })
@@ -1333,7 +1687,7 @@ function Fix-Action($id, $err) {
             Lock-Down $Root; foreach ($f in @('tunnel_key', 'known_hosts', 'tunnel.cmd')) { if (Test-Path -LiteralPath (Join-Path $Root $f)) { Lock-Down (Join-Path $Root $f) } }
             return $true
         }
-        'restart-tunnel' { Restart-Tunnel; return $true }
+        'restart-tunnel' { Restart-Tunnel; return $true }          # فقط ssh ِ خودِ تونلِ PC Remote (Get-TunnelProcs)
         'restart-rustdesk' {
             if ($DryRun) { Dry 'write RustDesk2.toml again, then restart the RustDesk service (install the service if it is missing)'; return $true }
             $ni = Node-Info
@@ -1371,6 +1725,27 @@ function Fix-Action($id, $err) {
 }
 
 # ---------------------------------------------------------------- خلاصه، راهنما، پوشه، پنل ----------------------------------------
+# متنِ فارسیِ «پوستهٔ پیش‌فرضِ OpenSSH روی PowerShell شد» برای خلاصه و راهنما: مقدارِ قبلی (از ssh-prior.json) و راهِ برگرداندن. (v2.2: این تغییر پیش‌تر بی‌خبر بود.)
+function Shell-Note {
+    $before = ''
+    $pf = Join-Path $Root 'ssh-prior.json'
+    if (Test-Path -LiteralPath $pf) {
+        try { $j = Get-Content -LiteralPath $pf -Raw -Encoding UTF8 | ConvertFrom-Json; $before = $(if ($j.had_default_shell) { 'قبلاً: ' + [string]$j.default_shell } else { 'قبلاً چیزی تنظیم نشده بود، یعنی cmd.exe' }) } catch { }
+    }
+    return ('«پوستهٔ پیش‌فرضِ» سرورِ SSH ِ این کامپیوتر روی PowerShell تنظیم شد' + $(if ($before) { ' (' + $before + ')' } else { '' }) + '؛ پس هر فرمانی که از راهِ دور (pc NAME run ...) می‌فرستید باید PowerShell باشد، نه cmd. با «PC-Remote-Setup.bat remove» به حالتِ قبل برمی‌گردد.')
+}
+
+# جدولِ HTMLِ همهٔ کدهای خطای «کامپیوتر» (از فهرستِ داخلِ همین فایل): کد، عنوان، چه کنید. برای راهنما (آفلاین).
+function Code-TableHtml {
+    $rows = ''
+    foreach ($k in ($script:ErrCatalog.Keys | Sort-Object)) {
+        $e = $script:ErrCatalog[$k]
+        if ($e.area -ne 'setup') { continue }
+        $rows += '<tr><td>' + (Esc $e.code) + '</td><td><b>' + (Esc $e.title) + '</b><br>' + (Esc $e.todo) + '</td></tr>'
+    }
+    return $rows
+}
+
 # فهرستِ «✔/✘/ℹ» ِ خلاصهٔ نهایی ← آرایه‌ای از @{kind=good|bad|note; text=متنِ فارسی}. از $script:Checks و $script:Summary و خطاها ساخته می‌شود.
 function Build-Summary {
     $l = New-Object System.Collections.Generic.List[object]
@@ -1392,6 +1767,8 @@ function Build-Summary {
     }
     Add-Item $(if ($script:Summary['agent'] -eq 'ok' -and (Ok-Of 'agent')) { 'good' } else { 'bad' }) 'تعمیرِ خودکار فعال است (هر ۵ دقیقه و هنگامِ روشن شدنِ ویندوز؛ گزارش به سرور)'
     if ($script:IpNote) { Add-Item 'note' $script:IpNote }
+    if ($script:Summary -and $script:Summary['re-enrolled'] -eq 'yes') { Add-Item 'note' 'این کامپیوتر از قبل روی سرور ثبت بود (نصبِ قبلی یا ثبتِ دستی)؛ ثبتش به‌روز شد و خطِ قدیمیِ تونل جایگزین شد (کدِ اطلاعاتی PCR-E042).' }
+    Add-Item 'note' (Shell-Note)
     return $l
 }
 
@@ -1429,6 +1806,7 @@ function Write-GuideFile($status, $name) {
         Replace('@@TASK@@', $(if ($h.tunnel) { 'فعال' } else { 'نیست' })).
         Replace('@@AGENT@@', $(if ($h.agent) { 'فعال' } else { 'نیست' })).
         Replace('@@LOG@@', (Esc (Join-Path $Root 'logs'))).
+        Replace('@@SHELLNOTE@@', (Esc (Shell-Note))).Replace('@@CODETABLE@@', (Code-TableHtml)).Replace('@@CODECOUNT@@', [string]@($script:ErrCatalog.Values | Where-Object { $_.area -eq 'setup' }).Count).
         Replace('@@ERR@@', $err).
         Replace('@@WHEN@@', (Get-Date).ToString('yyyy-MM-dd HH:mm'))
     $guide = Join-Path $Root 'guide.html'
@@ -1752,7 +2130,11 @@ function Setup {
             $r = Ask-Server 'enroll' @{ computer = $env:COMPUTERNAME; user = $winUser; windows = [Environment]::OSVersion.VersionString; tunnel_pubkey = $script:TunnelPub; host_key = $script:HostKey } 'invite'
             if (-not $r.ok) { throw ('the server refused: ' + $r.message) }
             $script:Info = $r
-            W-Text (Join-Path $Root 'node.json') (@{ name = $r.name; port = $r.port; user = $winUser; at = (Get-Date).ToString('s') } | ConvertTo-Json -Compress) $Utf8
+            W-Text (Join-Path $Root 'node.json') (@{ name = $r.name; port = $r.port; user = $winUser; at = (Get-Date).ToString('s'); host = [string]$r.host; tunnel_user = [string]$r.tunnel_user } | ConvertTo-Json -Compress) $Utf8
+            if ($r.replaced) {      # ثبتِ دوباره روی کامپیوترِ ثبت‌شده (نصبِ قبلی / ثبتِ دستی با همان کلیدِ میزبان): خطِ قدیمیِ تونل جایگزین شد؛ به کاربر بگو
+                $script:Summary['re-enrolled'] = 'yes'
+                [void](Report-Error 'PCR-E042' ('this computer was already registered on the server (first registered ' + [string]$r.previous + '); ' + [int]$r.old_key_lines + ' old tunnel key line(s) replaced by the new key' + $(if ($r.replaced_key) { ' (the key changed)' } else { ' (same key)' })) 'registering with the server')
+            }
         })
         $info = $script:Info; $compName = [string]$info.name
 
@@ -1853,7 +2235,8 @@ function Setup {
 function Remove-All {
     Say 'Removing PC Remote ...'
     if ($DryRun) {
-        Dry ('stop + unregister the tasks ' + $TaskPath + $TaskName + ' and ' + $TaskPath + $HealthTaskName); Dry 'end the tunnel ssh process'; Dry ('delete the PC Remote lines from ' + $AdminKeys)
+        Dry ('stop + unregister the tasks ' + $TaskPath + $TaskName + ' and ' + $TaskPath + $HealthTaskName); Dry 'end ONLY the tunnel ssh process of PC Remote (our tunnel key), no other ssh.exe'; Dry ('delete the PC Remote lines from ' + $AdminKeys)
+        Dry 'take our block out of sshd_config; put the OpenSSH DefaultShell and the stock OpenSSH firewall rule back as they were (ssh-prior.json)'
         Fw-Remove $FwSsh; Fw-Remove $FwRd; Fw-Remove $FwProbe
         Dry 'RustDesk: put the old RustDesk2.toml back (if there was one); uninstall RustDesk only if this tool installed it'
         Svc 'Stop' 'sshd'; Svc 'Manual' 'sshd'; Rm-It $Root
@@ -1864,8 +2247,7 @@ function Remove-All {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $tn -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
     }
-    Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'PCRemote' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    [void](Stop-TunnelProcs)            # فقط ssh ِ تونلِ خودِ PC Remote (کلیدِ تونلِ ما)؛ هیچ ssh.exe ِ دیگری (پشتیبانِ مالک، نشست‌های دستی) دست نمی‌خورد
     if (Test-Path -LiteralPath $AdminKeys) {
         $rest = [IO.File]::ReadAllLines($AdminKeys) | Where-Object { $_.Trim() -and ($_ -notmatch $KeyMark) -and ($_ -notmatch $CtlMark) }
         [IO.File]::WriteAllText($AdminKeys, ((@($rest) -join "`n") + "`n"), $Utf8)
@@ -1884,15 +2266,31 @@ function Remove-All {
         if ($u) { try { Start-Process cmd.exe -ArgumentList ('/c ' + $u) -Wait } catch {} }
         elseif (Test-Path -LiteralPath $RdPath) { try { Start-Process $RdPath -ArgumentList '--uninstall' -Wait } catch {} }
     } else { Stop-Service $RdService -Force -ErrorAction SilentlyContinue; Start-Service $RdService -ErrorAction SilentlyContinue }
+    # آنچه Configure-Sshd عوض کرده بود برمی‌گردد: بلوکِ ما از sshd_config (ویرایش‌های مالک می‌ماند)، DefaultShell ِ ویندوز، و قاعدهٔ پیش‌فرضِ OpenSSH-Server-In-TCP
+    try {
+        if (Test-Path -LiteralPath $SshdConfig) { [IO.File]::WriteAllText($SshdConfig, (Unconfigured-Text ([IO.File]::ReadAllLines($SshdConfig))), $Utf8) }
+    } catch { Say ('[!] could not take our block out of sshd_config: ' + $_.Exception.Message) }
+    $pf = Join-Path $Root 'ssh-prior.json'
+    if (Test-Path -LiteralPath $pf) {
+        try {
+            $j = Get-Content -LiteralPath $pf -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($j.had_default_shell) { New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force -Value ([string]$j.default_shell) | Out-Null }
+            else { Remove-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue }
+            if ($j.openssh_rule_was_enabled -eq $true) { Enable-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue }
+        } catch { Say ('[!] could not restore the OpenSSH default shell / firewall rule: ' + $_.Exception.Message) }
+    } else { Say '    (no ssh-prior.json: this install is older than v2.2, so the OpenSSH default shell (PowerShell) is left as it is)' }
     Stop-Service sshd -Force -ErrorAction SilentlyContinue
     Set-Service sshd -StartupType Manual -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
-    Say 'Done: the tunnel, the self-repair agent, the tasks, the administrator keys and the firewall rules are gone; RustDesk is back to how it was (uninstalled if this tool installed it); the OpenSSH server is stopped (start-up: manual).'
+    Say 'Done: the tunnel, the self-repair agent, the tasks, the administrator keys and the firewall rules are gone; sshd_config and the OpenSSH default shell are back to how they were; RustDesk is back to how it was (uninstalled if this tool installed it); the OpenSSH server is stopped (start-up: manual).'
     Say 'PCR-RESULT: ok'
     return 0
 }
 
 # --- نقطهٔ ورود ------------------------------------------------------------------------------------------------------------
+# «selfcheck»: فقط می‌گوید این برنامه خوانده و بار شد (نه Administrator، نه لاگ، نه هیچ اثرِ جانبی). به‌روزرسانیِ عامل (Update-Agent و `pc NAME update-agent`) پیش از جایگزینی
+# با آن می‌آزماید که PowerShell ِ همان کامپیوتر فایلِ تازه را می‌خواند.
+if ($Cmd -eq 'selfcheck') { Write-Output ('PCR-SELFCHECK-OK ' + $AgentVersion); exit 0 }
 # اگر Administrator نیستیم (و dryrun نیست؛ در حالتِ nogui هم هرگز پنجرهٔ UAC نشان داده نمی‌شود) همین فایل را با دسترسیِ مدیر دوباره اجرا می‌کند و کدِ ۳ می‌دهد (بخشِ .bat آن را «تمام» می‌داند).
 # اگر کاربر در پنجرهٔ ویندوز «No» زد ⇒ خطای فارسیِ PCR-E004 با «درستش کن» (دوباره بپرس).
 if (($DryRun -and (Test-Inject 'PCR-E004')) -or (-not $DryRun -and -not (Is-Admin))) {

@@ -23,7 +23,7 @@ function Fill($text) {
         '@@ENROLL_KEY_B64@@' = $keyB64; '@@ZIP_SHA256@@' = ('0' * 64); '@@RD_HOST@@' = '203.0.113.10'; '@@RD_PORT@@' = '21116'; '@@RD_RELAY@@' = '21117';
         '@@RD_KEY@@' = 'DUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDU='; '@@RD_EXE@@' = 'rustdesk-0.0.0-x86_64.exe'; '@@RD_SHA256@@' = ('0' * 64);
         '@@RD_VERSION@@' = '0.0.0'; '@@EXPIRES@@' = '2099-01-01 00:00'; '@@ENROLL_USER@@' = 'pcenroll'; '@@CTL_USER@@' = 'pcctl';
-        '@@AGENT_VERSION@@' = '2.0.0'; '@@OPENSSH_ZIP_URL@@' = 'https://example.invalid/OpenSSH-Win64.zip'
+        '@@AGENT_VERSION@@' = '2.2.0'; '@@OPENSSH_ZIP_URL@@' = 'https://example.invalid/OpenSSH-Win64.zip'
     }
     foreach ($k in $map.Keys) { $text = $text.Replace($k, $map[$k]) }
     return $text
