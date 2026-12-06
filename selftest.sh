@@ -545,7 +545,7 @@ reset_au; echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_E
 out=$(PCR_WATCH_NO_UPDATE=0 PCR_UNIT_PREFIX=no-such- python3 "$PYDIR/pc-watch"); hasnt "pc-watch (status run): a slow update is never started inside the 2-minute status run when the unit is missing" "$out" "agent update sent"
 has "pc-watch (status run): ...it says that the unit could not be started" "$out" "could not be started"
 echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
-# failure: recorded, a gap before the next try, doctor tells it; then the manual command works (here through the stdin fallback)
+# failure: recorded, a gap before the next try, doctor tells it; then the manual command works (the file goes in small pieces)
 reset_au; rm -f "$T/authkeys.fixes"
 echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
 touch "$T/authkeys.failswap"
@@ -553,18 +553,46 @@ out=$(UPD); has "a failing swap is reported by pc-watch" "$out" "pcr-selftest ag
 [ "$(au_field attempts)" = 1 ] && ok "...and recorded (attempts=1)" || bad "failed attempt not recorded" "($(au_field attempts))"
 out=$(UPD); hasnt "...and NOT retried at once (30 minute gap)" "$out" "agent update"
 has "pc doctor: the old agent is explained, with the failed automatic attempt" "$($PC doctor pcr-selftest)" "last automatic update attempt"
-rm -f "$T/authkeys.failswap"; touch "$T/authkeys.noscp"
-out=$($PC pcr-selftest update-agent); has "pc NAME update-agent: scp refused -> the file goes as base64 on stdin; updated" "$out" "updated"
-has "...the stand-in saw the stdin path and the swap" "$(cat "$T/authkeys.fixes")" "agent-send-stdin"
-cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...same bytes" || bad "stdin push differs" ""
+rm -f "$T/authkeys.failswap" "$T/authkeys.noscp" "$T/authkeys.drop" "$T/authkeys.agent"
+out=$($PC pcr-selftest update-agent); has "pc NAME update-agent: the file goes in small gzip pieces (no scp, no one big transfer); updated" "$out" "updated"
+has "...the stand-in received pieces, then the swap" "$(cat "$T/authkeys.fixes")" "agent-part"
+has "...the swap script ran" "$(cat "$T/authkeys.fixes")" "agent-update"
+cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...same bytes (pieces joined, gunzipped, SHA-256 checked)" || bad "pieces push differs" ""
 [ "$(au_field attempts)" = 0 ] && ok "...the manual run resets the attempt counter" || bad "attempt counter not reset" ""
-rm -f "$T/authkeys.noscp"
+[ -z "$(ls "$T"/sftp/C:/ProgramData/PCRemote/agent-part-* 2>/dev/null)" ] && ok "...no piece is left on the computer after the swap" || bad "pieces left behind" ""
+# a lossy line: the first remote calls are dropped (exit 255); every piece is retried and the push still completes
+rm -f "$T/authkeys.fixes" "$T/authkeys.agent"; echo 6 > "$T/authkeys.drop"
+out=$(PCR_PUSH_PAUSE=0 $PC pcr-selftest update-agent); has "a lossy line (the first 6 remote calls are dropped): every call is retried and the push completes" "$out" "updated"
+cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...same bytes after the retries" || bad "retried push differs" ""
+[ "$(cat "$T/authkeys.drop")" = 0 ] && ok "...all six drops were really hit (the retries happened)" || bad "drops not consumed" "($(cat "$T/authkeys.drop"))"
+# resume: pieces that an earlier attempt left on the computer (right size) are not sent again
+rm -f "$T/authkeys.fixes" "$T/authkeys.agent" "$T/authkeys.drop"
+NP=$(python3 - "$PCBIN" "$T/sftp/C:/ProgramData/PCRemote" <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+tag, chunks = L.agent_chunks(L.agent_ps1_bytes())
+os.makedirs(sys.argv[2], exist_ok=True)
+for i in (0, 1):
+    open(os.path.join(sys.argv[2], "agent-part-%s-%03d.txt" % (tag, i)), "w").write(chunks[i])
+open(os.path.join(sys.argv[2], "agent-part-%s-%03d.txt" % (tag, 2)), "w").write(chunks[2][:100])     # a damaged (short) piece is sent again
+print(len(chunks))
+PYEOF
+)
+out=$($PC pcr-selftest update-agent); has "resume: with pieces 0-1 already there (and a short piece 2) the push completes" "$out" "updated"
+[ "$(grep -c '^agent-part$' "$T/authkeys.fixes")" = "$((NP - 2))" ] && ok "...only the missing and the damaged pieces were sent ($((NP - 2)) of $NP)" || bad "resume sent the wrong pieces" "($(grep -c '^agent-part$' "$T/authkeys.fixes") of $NP)"
+cmp -s "$T/authkeys.agent" "$T/agent.ps1" && ok "...same bytes after the resume" || bad "resumed push differs" ""
+# a dead line: every call fails; the push gives up with a message that names the piece, nothing is swapped
+rm -f "$T/authkeys.fixes" "$T/authkeys.agent"; echo 9999 > "$T/authkeys.drop"
+out=$(PCR_PUSH_PAUSE=0 $PC pcr-selftest update-agent); has "a dead line: the push reports FAILED and names the piece it stopped at" "$out" "could not send the agent (piece 1 of"
+hasnt "...nothing was swapped" "$(cat "$T/authkeys.fixes" 2>/dev/null)" "agent-update"
+rm -f "$T/authkeys.drop"
 reset_au; rm -f "$T/authkeys.fixes"
 echo '{"version":"2.1.0","ok":true,"checks":{}}' | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
 out=$(PCR_NO_AUTO_UPDATE=1 UPD); hasnt "the kill switch (PCR_NO_AUTO_UPDATE=1) stops automatic updates" "$out" "agent update"
 [ ! -s "$T/authkeys.fixes" ] && ok "...nothing was sent" || bad "kill switch ignored" ""
 echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
-python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.want_agent_update: version, report age, the out/no-auto-update file, the 30 min/2 h/6 h gaps, the 4-failure stop, the 3-pushes stop" || bad "want_agent_update rules" ""
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.want_agent_update: version, report age, the out/no-auto-update file, the 30 min/2 h/6 h/12 h/24 h gaps, the 6-failure stop, the 3-pushes stop" || bad "want_agent_update rules" ""
 import os, sys, tempfile, time
 b = tempfile.mkdtemp(prefix="pcr-wau-")
 os.environ["PCR_BASE"] = b; os.makedirs(os.path.join(b, "out"))
@@ -586,13 +614,35 @@ assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 1, "ts
 assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 1, "ts": now - 2000}))[0], "30 min passed"
 assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 2, "ts": now - 2000}))[0], "2 h gap after 2 failures"
 assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 3, "ts": now - 30000}))[0], "6 h passed"
-assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 4, "ts": now - 900000}))[0], "gave up after 4 failures"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 4, "ts": now - 30000}))[0], "12 h gap after 4 failures"
+assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 4, "ts": now - 50000}))[0], "12 h passed"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 5, "ts": now - 50000}))[0], "24 h gap after 5 failures"
+assert L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 5, "ts": now - 90000}))[0], "24 h passed"
+assert not L.want_agent_update(node(au={"to": V, "ok": False, "attempts": 6, "ts": now - 900000}))[0], "gave up after 6 failures"
 assert not L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 1, "ts": now - 60}))[0], "just pushed"
 assert L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 1, "ts": now - 2000}))[0], "pushed 30 min ago and still old: once more"
 assert not L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 3, "ts": now - 90000}))[0], "pushed 3 times, still old: stop"
-assert L.want_agent_update(node(au={"to": "1.0.0", "ok": False, "attempts": 4, "ts": now}))[0], "an old record of another version does not block"
+assert L.want_agent_update(node(au={"to": "1.0.0", "ok": False, "attempts": 6, "ts": now}))[0], "an old record of another version does not block"
 open(os.path.join(b, "out", "no-auto-update"), "w").close()
 assert not L.want_agent_update(node())[0], "out/no-auto-update"
+PYEOF
+
+# ---- the pieces of the agent push (pure): gzip + base64 in small pieces that join back to the exact agent; the encoded scripts stay small (the command line limit of the remote shell)
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.agent_chunks: the pieces join (base64, gunzip) to the exact agent, none is longer than AGENT_CHUNK; the encoded scripts are short" || bad "agent_chunks / script sizes" ""
+import base64, gzip, os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+data = L.agent_ps1_bytes()
+tag, ch = L.agent_chunks(data)
+assert gzip.decompress(base64.b64decode("".join(ch))) == data, "pieces do not join to the agent"
+assert len(ch) >= 2 and all(0 < len(c) <= L.AGENT_CHUNK for c in ch), [len(c) for c in ch]
+assert tag == L.sha256_hex(data)[:12].lower()
+assert (tag, ch) == L.agent_chunks(data), "gzip must be deterministic (resume compares sizes)"
+sha = L.sha256_hex(data)
+assert len(L.ps_encoded(L.agent_swap_script(sha, L.AGENT_VERSION, tag, len(ch)))) < 7600, "swap script too long for a remote command line"
+assert len(L.ps_encoded(L.agent_part_script(tag, 0))) < 2000 and len(L.ps_encoded(L.agent_parts_script(tag))) < 2000
+assert "agent-part-%s-{0:D3}.txt" % tag in L.agent_swap_script(sha, L.AGENT_VERSION, tag, len(ch))
+assert "agent-part-" not in L.agent_swap_script(sha, L.AGENT_VERSION).replace("agent-part-*.txt", "")
 PYEOF
 
 # ---- the tunnel-port allocator (pure): skips the registered computers, every other key line's port and a port something listens on

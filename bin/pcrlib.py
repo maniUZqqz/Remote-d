@@ -845,78 +845,135 @@ def agent_info():
 
 
 AGENT_REMOTE_DIR = "C:/ProgramData/PCRemote"
+AGENT_CHUNK = 12000          # حرفِ base64 در هر «قطعه» (≈ ۹ کیلوبایتِ gzip)؛ هر قطعه یک ssh ِ کوتاهِ جدا و تکرارپذیر است
+PUSH_BUDGET = 600            # ثانیه: بیشینهٔ زمانِ یک تلاشِ push (یونیتِ pc-agent-update.service مهلتِ ۱۵ دقیقه دارد)
 
 
-def agent_swap_script(sha, version):
-    """اسکریپتِ PowerShell ِ «جایگزینیِ امنِ عامل» (از راهِ ssh، با دسترسیِ مدیر) برای `pc NAME update-agent`: فایلِ agent-new.ps1 که scp گذاشته را
-    با SHA-256 می‌سنجد، با `selfcheck` (بدونِ هیچ اثرِ جانبی) می‌آزماید که PowerShell ِ همان کامپیوتر آن را می‌خواند، نسخهٔ قبلی را به agent.prev.ps1 پشتیبان
-    می‌کند، جایگزین می‌کند و کارِ سلامت‌سنج را فوراً اجرا می‌کند. هر مرحله شکست بخورد، agent.ps1 دست‌نخورده می‌ماند و فایلِ جدید پاک می‌شود."""
+def agent_chunks(data):
+    """بایت‌های agent.ps1 ← (برچسب, قطعه‌ها): gzip (با زمانِ صفر، پس همیشه همان بایت‌ها) ← base64 ← تکه‌های AGENT_CHUNK حرفی. «برچسب» ۱۲ حرفِ اولِ
+    SHA-256 ِ خودِ فایل است؛ قطعهٔ i روی کامپیوتر agent-part-<برچسب>-NNN.txt می‌شود، پس قطعه‌های یک تلاشِ نیمه‌کاره در تلاشِ بعدی دوباره استفاده
+    می‌شوند و قطعهٔ نسخهٔ دیگر هرگز قاطی نمی‌شود. (۲۷۸ کیلوبایتِ agent.ps1 ≈ ۷۶ کیلوبایتِ gzip ≈ ۹ قطعه؛ روی خطِ پرتلفات یک فایلِ بزرگ نمی‌رسید.)"""
+    import gzip
+
+    b = base64.b64encode(gzip.compress(data, 9, mtime=0)).decode("ascii")
+    return sha256_hex(data)[:12].lower(), [b[i:i + AGENT_CHUNK] for i in range(0, len(b), AGENT_CHUNK)]
+
+
+def agent_parts_script(tag):
+    """اسکریپتِ PowerShell ِ «کدام قطعه‌ها از تلاشِ قبلی روی کامپیوتر مانده»: agent-part-<tag>-*.txt را با اندازه می‌شمارد؛ خروجی
+    «pc-remote-parts 000:12000 001:12000 ...» (بدونِ قطعه فقط «pc-remote-parts »). سرور قطعه‌ای را که اندازه‌اش درست است دوباره نمی‌فرستد."""
+    return ("$d = Join-Path $env:ProgramData 'PCRemote'\n"
+            "$r = @(Get-ChildItem -LiteralPath $d -Filter 'agent-part-%s-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName.Substring($_.BaseName.Length - 3) + ':' + $_.Length })\n"
+            "Write-Output ('pc-remote-parts ' + ($r -join ' '))\n" % tag)
+
+
+def agent_part_script(tag, i):
+    """اسکریپتِ PowerShell ِ نوشتنِ قطعهٔ i: متنِ base64 از stdin می‌آید و در agent-part-<tag>-<iii>.txt نوشته می‌شود (هر بار روی همان فایل، پس تکرارش
+    بی‌ضرر است). خروجی «pc-remote-agent-part iii طول»؛ سرور طولِ برگشتی را با طولِ قطعه می‌سنجد (stdin ناقص ⇒ طولِ کمتر ⇒ دوباره). فقط حرف‌های base64 نگه داشته می‌شوند: BOM یا CR/LF ِ احتمالیِ stdin ِ کنسول اثری ندارد."""
     return ("$ErrorActionPreference = 'Stop'\n"
-            "$d = Join-Path $env:ProgramData 'PCRemote'\n"
-            "$new = Join-Path $d 'agent-new.ps1'; $cur = Join-Path $d 'agent.ps1'\n"
-            "try {\n"
-            "  if (-not (Test-Path -LiteralPath $new)) { throw 'the new agent file did not arrive' }\n"
-            "  $h = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash\n"
-            "  if ($h -ne '%(sha)s') { throw ('SHA-256 does not match: ' + $h) }\n"
-            "  $o = (& (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $new selfcheck 2>&1 | Out-String)\n"
-            "  if ($o -notmatch 'PCR-SELFCHECK-OK %(ver)s') { throw ('selfcheck failed: ' + $o.Trim()) }\n"
-            "  if (Test-Path -LiteralPath $cur) { Copy-Item -LiteralPath $cur -Destination (Join-Path $d 'agent.prev.ps1') -Force }\n"
-            "  Move-Item -LiteralPath $new -Destination $cur -Force\n"
-            "  Start-ScheduledTask -TaskPath '\\PCRemote\\' -TaskName 'PC Remote health' -ErrorAction SilentlyContinue\n"
-            "  Write-Output 'pc-remote-agent-updated %(ver)s'\n"
-            "} catch { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue; Write-Output ('pc-remote-agent-update-failed ' + $_.Exception.Message); exit 1 }\n"
-            % {"sha": sha, "ver": version})
+            "$t = [Console]::In.ReadToEnd() -replace '[^A-Za-z0-9+/=]', ''\n"
+            "[IO.File]::WriteAllText((Join-Path (Join-Path $env:ProgramData 'PCRemote') 'agent-part-%(tag)s-%(i)03d.txt'), $t, [Text.Encoding]::ASCII)\n"
+            "Write-Output ('pc-remote-agent-part %(i)03d ' + $t.Length)\n" % {"tag": tag, "i": i})
 
 
-def push_agent(n, timeout=300):
-    """عاملِ نسخهٔ تازه را از سرور روی کامپیوتر می‌گذارد (برای کامپیوترهایی که عاملِ قدیمی دارند و خودشان نمی‌توانند به‌روز شوند):
-    agent.ps1 را با scp به C:/ProgramData/PCRemote/agent-new.ps1 می‌فرستد (اگر scp نشد، از راهِ stdin و base64)، بعد `agent_swap_script` را اجرا می‌کند.
-    فقط همین یک فایل جایگزین می‌شود؛ Setup دوباره اجرا نمی‌شود و تونل/RustDesk/کلیدها دست نمی‌خورند. برمی‌گرداند (موفق؟, متن)."""
-    r = routes(n)
-    if not r:
+def agent_swap_script(sha, version, tag="", count=0):
+    """اسکریپتِ PowerShell ِ «جایگزینیِ امنِ عامل» (از راهِ ssh، با دسترسیِ مدیر) برای `pc NAME update-agent`. اگر count>0 اول قطعه‌های
+    agent-part-<tag>-000..count-1 را به‌ترتیب به‌هم می‌چسباند (base64 ← gunzip) و agent-new.ps1 می‌سازد؛ بعد SHA-256 را می‌سنجد، با `selfcheck` (بدونِ هیچ
+    اثرِ جانبی) می‌آزماید که PowerShell ِ همان کامپیوتر آن را می‌خواند، نسخهٔ قبلی را به agent.prev.ps1 پشتیبان می‌کند، جایگزین می‌کند و پیامِ موفقیت را
+    **پیش از** شروعِ کارِ سلامت‌سنج می‌نویسد (عاملِ تازه تونل را دوباره می‌سازد و ssh ِ جاری را می‌بندد؛ پیام باید پیش از آن به سرور برسد). هر مرحله شکست
+    بخورد agent.ps1 دست‌نخورده می‌ماند و فایلِ جدید و قطعه‌ها پاک می‌شوند. اگر agent.ps1 از قبل همان SHA-256 را دارد (تکرارِ تلاشی که جوابش گم شد) فقط
+    «از قبل بود» می‌گوید. خروجی: «pc-remote-agent-updated نسخه» یا «pc-remote-agent-update-failed علت»."""
+    pre = ""
+    if count:
+        pre = ("  $sb = New-Object System.Text.StringBuilder\n"
+               "  for ($i = 0; $i -lt %(count)d; $i++) { $p = Join-Path $d ('agent-part-%(tag)s-{0:D3}.txt' -f $i); if (-not (Test-Path -LiteralPath $p)) { throw ('piece ' + $i + ' is missing') }; [void]$sb.Append([IO.File]::ReadAllText($p)) }\n"
+               "  $bytes = [Convert]::FromBase64String($sb.ToString())\n"
+               "  $ms = New-Object IO.MemoryStream (,$bytes)\n"
+               "  $gz = New-Object IO.Compression.GZipStream ($ms, [IO.Compression.CompressionMode]::Decompress)\n"
+               "  $o = New-Object IO.MemoryStream; $gz.CopyTo($o); $gz.Dispose()\n"
+               "  [IO.File]::WriteAllBytes($new, $o.ToArray())\n")
+    s = ("$ErrorActionPreference = 'Stop'\n"
+         "$d = Join-Path $env:ProgramData 'PCRemote'\n"
+         "$new = Join-Path $d 'agent-new.ps1'; $cur = Join-Path $d 'agent.ps1'\n"
+         "$clean = { Get-ChildItem -LiteralPath $d -Filter 'agent-part-*.txt' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }\n"
+         "try {\n"
+         "  if ((Test-Path -LiteralPath $cur) -and ((Get-FileHash -LiteralPath $cur -Algorithm SHA256).Hash -eq '%(sha)s')) { & $clean; Write-Output 'pc-remote-agent-updated %(ver)s (it was already in place)'; exit 0 }\n"
+         + pre +
+         "  if (-not (Test-Path -LiteralPath $new)) { throw 'the new agent file did not arrive' }\n"
+         "  $h = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash\n"
+         "  if ($h -ne '%(sha)s') { throw ('SHA-256 does not match: ' + $h) }\n"
+         "  $o = (& (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $new selfcheck 2>&1 | Out-String)\n"
+         "  if ($o -notmatch 'PCR-SELFCHECK-OK %(ver)s') { throw ('selfcheck failed: ' + $o.Trim()) }\n"
+         "  if (Test-Path -LiteralPath $cur) { Copy-Item -LiteralPath $cur -Destination (Join-Path $d 'agent.prev.ps1') -Force }\n"
+         "  Move-Item -LiteralPath $new -Destination $cur -Force\n"
+         "  & $clean\n"
+         "  Write-Output 'pc-remote-agent-updated %(ver)s'\n"
+         "  Start-ScheduledTask -TaskPath '\\PCRemote\\' -TaskName 'PC Remote health' -ErrorAction SilentlyContinue\n"
+         "} catch { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue; & $clean; Write-Output ('pc-remote-agent-update-failed ' + $_.Exception.Message); exit 1 }\n")
+    return s % {"sha": sha, "ver": version, "tag": tag, "count": count}
+
+
+def push_agent(n, timeout=90, budget=None):
+    """عاملِ نسخهٔ تازه را از سرور روی کامپیوتر می‌گذارد (برای کامپیوترهایی که عاملِ قدیمی دارند و خودشان نمی‌توانند به‌روز شوند). **v2.2 برای خطِ
+    پرتلفات:** فایلِ ۲۷۸ کیلوبایتی یک‌جا نمی‌رفت (سه تلاشِ واقعی با «Broken pipe» شکست خورد)؛ حالا gzip + base64 در قطعه‌های ≈ ۱۲ هزار حرفی (`agent_chunks`)،
+    هر قطعه با یک ssh ِ کوتاهِ جدا که تا ۵ بار تکرار می‌شود (قطعه‌ای که سالم رسیده بود دوباره نمی‌رود؛ تلاشِ بعدی هم از همان‌جا ادامه می‌دهد)، بعد یک
+    اسکریپت قطعه‌ها را می‌چسباند و `agent_swap_script` عامل را جایگزین می‌کند (۳ تلاش؛ جایگزینیِ تکراری بی‌ضرر است). `timeout` = مهلتِ هر ssh؛ `budget` = بیشینهٔ
+    کلِ زمان (پیش‌فرض PUSH_BUDGET). فقط این یک فایل جایگزین می‌شود؛ Setup دوباره اجرا نمی‌شود و تونل/RustDesk/کلیدها دست نمی‌خورند. برمی‌گرداند (موفق؟, متن).
+    PCR_PUSH_PAUSE = ثانیه‌های صبر بینِ تکرارها (پیش‌فرض ۶؛ آزمون ۰)."""
+    if not routes(n):
         return False, "no route (the tunnel is down)"
-    _label, host, port = r[0]
+    budget = PUSH_BUDGET if budget is None else budget
+    pause = float(os.environ.get("PCR_PUSH_PAUSE", "6"))
     data = agent_ps1_bytes()
     sha = sha256_hex(data)
-    dest = "%s/agent-new.ps1" % AGENT_REMOTE_DIR
-    td = tempfile.mkdtemp(prefix="pcr-agent-")
-    try:
-        src = os.path.join(td, "agent-new.ps1")
-        with open(src, "wb") as fh:
-            fh.write(data)
-        opts = [o if o != "-p" else "-P" for o in ssh_opts(port)]
-        try:
-            p = subprocess.run(["scp"] + opts + [src, "%s@%s:%s" % (n["user"], host, dest)], capture_output=True, timeout=timeout)
-            sent = p.returncode == 0
-            why = (p.stdout + p.stderr).decode("utf-8", "replace").strip()[-200:]
-        except (subprocess.TimeoutExpired, OSError) as e:
-            sent, why = False, str(e)
-        if not sent:                                                    # راهِ دوم: base64 روی stdin (بدونِ sftp)
-            import base64
+    tag, chunks = agent_chunks(data)
+    t0 = time.monotonic()
 
-            script = ("$ErrorActionPreference='Stop'; $d = Join-Path $env:ProgramData 'PCRemote'; "
-                      "$b = [Console]::In.ReadToEnd(); [IO.File]::WriteAllBytes((Join-Path $d 'agent-new.ps1'), [Convert]::FromBase64String($b.Trim())); Write-Output 'pc-remote-agent-sent'")
+    def call(script, stdin=None, tries=4, done="", stop="", tmo=None):
+        """یک اسکریپت را روی کامپیوتر اجرا می‌کند و تا tries بار (با pause ثانیه صبر) تکرار می‌کند تا `done` در خروجی بیاید (یا `stop` که شکستِ قطعی است)؛
+        قطعِ تونل/مهلت/خروجیِ ناقص همه «دوباره». از budget بگذرد دیگر تکرار نمی‌کند. برمی‌گرداند (کد, خروجی)."""
+        code, out = 255, ""
+        for k in range(tries):
+            if time.monotonic() - t0 > budget:
+                return 255, out or "out of time (%d s)" % budget
             try:
-                code, out = ssh_run(n, ps_encoded(script), timeout=timeout, stdin=base64.b64encode(data))
+                code, out = ssh_run(n, ps_encoded(script), timeout=tmo or timeout, stdin=stdin)
             except (subprocess.TimeoutExpired, OSError) as e:
-                return False, "could not send the agent (scp: %s; stdin: %s)" % (why, e)
-            if code != 0 or "pc-remote-agent-sent" not in out:
-                return False, "could not send the agent (scp: %s; stdin: %s)" % (why, out.strip()[-160:])
-    finally:
-        import shutil
+                code, out = 255, "%s" % e
+            if (done and done in out) or (stop and stop in out):
+                break
+            if k < tries - 1 and pause > 0:
+                time.sleep(pause)
+        return code, out
 
-        shutil.rmtree(td, ignore_errors=True)
-    try:
-        code, out = ssh_run(n, ps_encoded(agent_swap_script(sha, AGENT_VERSION)), timeout=timeout)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        return False, "the swap did not answer: %s" % e
-    ok = code == 0 and "pc-remote-agent-updated" in out
-    return ok, out.strip()[-300:]
+    have = {}                                                            # قطعه‌هایی که از تلاشِ قبلی روی کامپیوتر مانده: {شماره: اندازه}
+    _c, out = call(agent_parts_script(tag), tries=2, done="pc-remote-parts")
+    m = re.search(r"pc-remote-parts([^\r\n]*)", out)
+    for tok in (m.group(1).split() if m else []):
+        try:
+            idx, size = tok.split(":")
+            have[int(idx)] = int(size)
+        except ValueError:
+            pass
+    sent = skipped = 0
+    for i, c in enumerate(chunks):
+        if have.get(i) == len(c):
+            skipped += 1
+            continue
+        want = "pc-remote-agent-part %03d %d" % (i, len(c))
+        _c, out = call(agent_part_script(tag, i), stdin=c.encode("ascii"), tries=5, done=want)
+        if want not in out:
+            return False, "could not send the agent (piece %d of %d; %d sent, %d were already there: %s)" % (i + 1, len(chunks), sent, skipped, out.strip()[-160:])
+        sent += 1
+    _c, out = call(agent_swap_script(sha, AGENT_VERSION, tag, len(chunks)), tries=3, done="pc-remote-agent-updated", stop="pc-remote-agent-update-failed", tmo=max(timeout, 180))
+    ok = "pc-remote-agent-updated" in out
+    text = out.strip()[-300:]
+    return ok, ("%s [%d pieces: %d sent, %d already there]" % (text, len(chunks), sent, skipped)) if ok else text
 
 
 def record_agent_update(name, ok, text, manual=False):
     """نتیجهٔ آخرین تلاشِ به‌روزرسانیِ عامل را زیرِ قفل در رکوردِ کامپیوتر می‌گذارد: {at, ts, from, to, ok, msg, attempts}. موفقیت ⇒ attempts=0؛ شکست ⇒ +۱
-    (pc-watch با فاصله‌های ۳۰ دقیقه، ۲، ۶ و ۲۴ ساعت تکرار می‌کند و بعد از ۴ شکست می‌ایستد؛ اجرای دستیِ `pc NAME update-agent` شمارنده را صفر می‌کند)."""
+    (pc-watch با فاصله‌های ۳۰ دقیقه، ۲، ۶ ، ۱۲ و ۲۴ ساعت تکرار می‌کند و بعد از ۶ شکست می‌ایستد؛ اجرای دستیِ `pc NAME update-agent` شمارنده را صفر می‌کند)."""
     def put(n):
         """رکوردِ تلاش را در n["agent_update"] می‌نویسد."""
         au = n.get("agent_update") or {}
@@ -928,13 +985,13 @@ def record_agent_update(name, ok, text, manual=False):
     return node_patch(name, put)
 
 
-UPDATE_GAPS = (0, 1800, 7200, 21600)          # ثانیه: فاصلهٔ لازم پیش از تلاشِ بعدی بعد از ۰، ۱، ۲، ۳ شکست؛ بعد از ۴ شکست دیگر خودکار نه
+UPDATE_GAPS = (0, 1800, 7200, 21600, 43200, 86400)          # ثانیه: فاصلهٔ لازم پیش از تلاشِ بعدی بعد از ۰ تا ۵ شکست؛ بعد از ۶ شکست دیگر خودکار نه
 
 
 def want_agent_update(n, now=None):
     """آیا pc-watch باید همین حالا عاملِ این کامپیوتر را به‌روز کند؟ شرط‌ها: گزارشِ سلامتِ تازه (≤۱۵ دقیقه) با نسخهٔ **قدیمی‌تر** از نسخهٔ سرور،
     کلیدِ خاموشیِ `out/no-auto-update` (یا PCR_NO_AUTO_UPDATE=1) نباشد، فاصلهٔ لازم از تلاشِ قبلی گذشته باشد، و بعد از ۳ جایگزینیِ «موفق» که نسخه
-    عوض نشد یا ۴ شکست دیگر خودکار تلاش نشود. (داشتنِ مسیر را خودِ push می‌سنجد.) برمی‌گرداند (bool, دلیل)."""
+    عوض نشد یا ۶ شکست دیگر خودکار تلاش نشود. (داشتنِ مسیر را خودِ push می‌سنجد.) برمی‌گرداند (bool, دلیل)."""
     now = now or time.time()
     h = n.get("health") or {}
     cur = h.get("version")

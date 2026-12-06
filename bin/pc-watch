@@ -10,7 +10,7 @@ v2.2 — دو کارِ تازه (هر دو فقط روی کامپیوترِ خو
   ۱) «تونلِ گیرکرده»: یک نشستِ sshd ِ کاربرِ تونل پورتِ -R را نگه داشته ولی بنرِ SSH از آن برنمی‌گردد (اتصال‌های عبوری reset می‌شوند)؛ بعد از
      PCR_STUCK_N بار پیاپی (پیش‌فرض ۳ ≈ ۶ دقیقه) فقط همان نشست بسته می‌شود تا کامپیوتر دوباره وصل شود (حداکثر هر ۱۵ دقیقه یک بار برای هر کامپیوتر).
   ۲) «به‌روزرسانیِ خودکارِ عاملِ قدیمی»: کامپیوترِ آنلاینی که گزارشش نسخهٔ عاملِ قدیمی‌تر از سرور را نشان می‌دهد با `pc NAME update-agent` (فقط agent.ps1،
-     با SHA-256 + selfcheck + پشتیبان) به‌روز می‌شود؛ فاصله‌ها ۰، ۳۰ دقیقه، ۲، ۶ ساعت و بعد از ۴ شکست می‌ایستد. خاموش کردن: `touch out/no-auto-update`
+     با SHA-256 + selfcheck + پشتیبان) به‌روز می‌شود؛ فاصله‌ها ۰، ۳۰ دقیقه، ۲، ۶، ۱۲، ۲۴ ساعت و بعد از ۶ شکست می‌ایستد. خاموش کردن: `touch out/no-auto-update`
      (یا PCR_NO_AUTO_UPDATE=1). برای آزمون: PCR_WATCH_NO_UPDATE=1 این بخش را اجرا نمی‌کند، PCR_UPDATE_ONLY=نام آن را به یک کامپیوتر محدود می‌کند،
      PCR_WATCH_INLINE=1 به‌جای یونیتِ systemd همان‌جا اجرا می‌کند، PCR_WATCH_ONLY=نام کلِ نگهبان (وضع، تونلِ گیرکرده، به‌روزرسانی) را به یک کامپیوتر محدود می‌کند.
 هیچ تنظیمِ دیگری روی کامپیوترها عوض نمی‌شود. خروجی: یک خط برای هر کامپیوتر (برای تست). کدِ خروج همیشه ۰.
@@ -116,7 +116,7 @@ def auto_update(rows):
         if not want or not L.routes(n):
             continue
         lines.append("%s agent update: %s" % (n["name"], why))
-        ok, text = L.push_agent(n, timeout=240)
+        ok, text = L.push_agent(n)
         L.record_agent_update(n["name"], ok, text)
         lines.append("%s agent update %s: %s" % (n["name"], "sent" if ok else "FAILED", text[-120:].replace("\n", " ")))
     return lines
