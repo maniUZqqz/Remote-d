@@ -1,9 +1,10 @@
 #!/bin/bash
-# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۲). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
+# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۲.۱). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
 # یک «کامپیوترِ ساختگی» (یک sshd ِ موقت روی 127.0.0.1:2299 با tests/fakeps.sh) و یک «کنترلرِ ساختگی» می‌سازد و می‌آزماید:
 #   وضعیتِ سرورِ RustDesk ← دعوت ← ثبت ← تونل ← pc list/run ← RustDesk (ثبتِ شناسه، آنلاین بودن) ← حالتِ IP ثابت (مستقیم و بازگشت
 #   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← «کانالِ کامپیوتر» (گزارشِ سلامت، لاگ، پروب، ping؛ بعد از ابطالِ دعوت هم)
 #   ← بخشِ ۷c (v2.2): ثبتِ دوباره، فایل‌های عامل، تونلِ گیرکرده، به‌روزرسانیِ خودکارِ عامل، «از کی آفلاین»، نوشتنِ اتمی
+#   ← بخشِ ۷d (v2.2.1): کلیدها از «چک‌اوتِ دوم» (هیچ خطِ زنده‌ای نمی‌رود)، تکرارِ بنرِ `check`، ارتقای دعوتِ قالب‌قدیمی؛ و در پایان پاک‌سازیِ پوشه‌های pcr-wau-* و شناسهٔ ساختگیِ RustDesk
 #   ← تشخیصِ فارسی (pc doctor)، pc-watch، فهرستِ خطاها ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
 # با متغیرهای PCR_* همان کد روی جعبهٔ آزمایش می‌دود (کاربران/پورت‌ها/پوشه‌های دیگر). کدِ خروج ۰ = همه درست.
 # نکتهٔ مهم دربارهٔ «ثبتِ شناسهٔ RustDesk»: hbbs هر شناسه را فقط حدودِ ۳۰ ثانیه «آنلاین» می‌داند (کلاینتِ واقعی هر چند ثانیه دوباره ثبت می‌کند).
@@ -23,6 +24,8 @@ PASS=0; FAIL=0; TUN=""; KA=""; SILENT=""; STK=""
 export PCR_WATCH_ONLY=pcr-selftest   # v2.2: every pc-watch run of this test looks at the stand-in only (never at a real computer of the live server)
 export PCR_WATCH_NO_UPDATE=1       # v2.2: no test run of pc-watch may push an agent to a computer (the dedicated tests in 7c switch it on for the stand-in only)
 LEFT0=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)       # بقایای قدیمیِ آزمونِ زنده؛ این اجرا نباید چیزی به آن‌ها اضافه کند
+WAU0=$(ls -d /tmp/pcr-wau-* 2>/dev/null | wc -l)               # v2.2.1: پوشه‌های /tmp/pcr-wau-* ِ بازمانده؛ این اجرا نباید چیزی به آن‌ها اضافه کند (پوشه‌های خودش زیرِ $T/wau می‌روند)
+export PCR_WAU_DIR="$T/wau"; mkdir -p "$PCR_WAU_DIR"
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1  $2"; FAIL=$((FAIL+1)); }
 has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "(missing «$3»; got: ${2:0:240})";; esac; }
@@ -34,12 +37,24 @@ cleanup() {
   foreign_drop
   [ -n "$SILENT" ] && kill "$SILENT" 2>/dev/null
   [ -n "$STK" ] && kill "$STK" 2>/dev/null
-  [ -n "$KA" ] && kill "$KA" 2>/dev/null
+  if [ -n "$KA" ]; then pkill -P "$KA" 2>/dev/null; kill "$KA" 2>/dev/null; KA=""; sleep 1; fi         # حلقهٔ نبض را اول بکش: وگرنه شناسه را دوباره ثبت می‌کند
   [ -n "$TUN" ] && kill "$TUN" 2>/dev/null
   [ -f "$T/sshd.pid" ] && kill "$(cat "$T/sshd.pid")" 2>/dev/null
   wait 2>/dev/null
+  rid_forget
+  [ -n "${PCR_WAU_DIR:-}" ] && case "$PCR_WAU_DIR" in */wau) rm -rf "$PCR_WAU_DIR" ;; esac               # پوشه‌های موقتِ آزمونِ want_agent_update (v2.2.1: هر اجرا پاک می‌کند)
 }
 trap cleanup EXIT
+# v2.2.1: شناسهٔ ساختگیِ RustDesk ِ این اجرا ($RID) را از پایگاهِ hbbs برمی‌دارد (پیش‌تر برای همیشه می‌ماند): فقط همان یک شناسه، فقط اگر شکلِ ساختگی (pcrt + ۸ هگز) داشته باشد
+rid_forget() {
+  [ -n "${RID:-}" ] || return 0
+  python3 - "$PCBIN" "$RID" <<'PYEOF' 2>/dev/null
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+L.rd_forget_test_ids([sys.argv[2]])
+PYEOF
+}
 # خطِ آزمایشیِ «کلیدِ بیگانه» در کلیدهای کاربرِ تونل (بخشِ ۴) را برمی‌دارد — فقط همان خط (برچسبِ selftest-foreign:keep)؛ در هر خروجی از cleanup صدا زده می‌شود
 foreign_drop() {
   python3 - "$PCBIN" <<'PYEOF' 2>/dev/null
@@ -594,7 +609,7 @@ out=$(PCR_NO_AUTO_UPDATE=1 UPD); hasnt "the kill switch (PCR_NO_AUTO_UPDATE=1) s
 echo "{\"version\":\"$AV\",\"ok\":true,\"checks\":{}}" | ssh "${N[@]}" "$U_ENR@$HOST" health >/dev/null
 python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.want_agent_update: version, report age, the out/no-auto-update file, the 30 min/2 h/6 h/12 h/24 h gaps, the 6-failure stop, the 3-pushes stop" || bad "want_agent_update rules" ""
 import os, sys, tempfile, time
-b = tempfile.mkdtemp(prefix="pcr-wau-")
+b = tempfile.mkdtemp(prefix="pcr-wau-", dir=os.environ.get("PCR_WAU_DIR") or None)         # v2.2.1: زیرِ پوشهٔ آزمون ($T/wau) تا در پایان پاک شود
 os.environ["PCR_BASE"] = b; os.makedirs(os.path.join(b, "out"))
 sys.path.insert(0, os.path.dirname(sys.argv[1]))
 import pcrlib as L
@@ -700,6 +715,25 @@ PYEOF
 grep -q "ClientAliveCountMax 10" "$HERE/install.sh" && ! grep -q "ClientAliveCountMax 3" "$HERE/install.sh" && ok "install.sh writes ClientAliveCountMax 10 for the tunnel user (lossy lines), not 3" || bad "install.sh ClientAliveCountMax" ""
 grep -q "ServerAliveInterval=20 -o ServerAliveCountMax=15" "$HERE/windows/PC-Remote-Setup.template.bat" && ok "tunnel.cmd tolerates a lossy line (ServerAliveInterval 20 x CountMax 15)" || bad "tunnel.cmd keep-alive" ""
 
+echo "=== 7d. v2.2.1: key lines from another checkout (nothing live is lost), the check-banner retry, the old invitation format, test leftovers"
+out=$(bash "$HERE/tests/keys-guard.sh" 2>&1)
+echo "$out" | grep -E '^(FAIL|RESULT)' | head -20
+n=$(echo "$out" | grep -c '^PASS'); f=$(echo "$out" | grep -c '^FAIL')
+PASS=$((PASS+n)); FAIL=$((FAIL+f))
+[ "$f" = 0 ] && [ "$n" -ge 40 ] && ok "tests/keys-guard.sh: $n checks passed (pc from a second checkout loses no live key line; .bak, atomic, guard, keys-upgrade, tidy)" || bad "tests/keys-guard.sh" "($n passed, $f failed)"
+out=$(python3 "$HERE/tests/check-retry.py" 2>&1)
+echo "$out" | grep -E '^(FAIL|RESULT)' | head -10
+n=$(echo "$out" | grep -c '^PASS'); f=$(echo "$out" | grep -c '^FAIL')
+PASS=$((PASS+n)); FAIL=$((FAIL+f))
+[ "$f" = 0 ] && [ "$n" -ge 6 ] && ok "tests/check-retry.py: $n checks passed (pc-enroll check retries a late banner once with 8 s)" || bad "tests/check-retry.py" "($n passed, $f failed)"
+if [ -x "$HERE/tests/invite-upgrade.sh" ]; then
+  out=$(bash "$HERE/tests/invite-upgrade.sh" 2>&1)
+  echo "$out" | grep -E '^(FAIL|RESULT)' | head -10
+  n=$(echo "$out" | grep -c '^PASS'); f=$(echo "$out" | grep -c '^FAIL')
+  PASS=$((PASS+n)); FAIL=$((FAIL+f))
+  [ "$f" = 0 ] && [ "$n" -ge 6 ] && ok "tests/invite-upgrade.sh: $n checks passed (an old-format invitation line still authenticates after the upgrade and now reports the client address)" || bad "tests/invite-upgrade.sh" "($n passed, $f failed)"
+fi
+
 echo "=== 8. refusals"
 out=$(ssh "${O[@]}" "$U_ENR@$HOST" 'id; cat /etc/shadow'); has "invite key: any other request is refused" "$out" '"ok": false'
 out=$(timeout 10 ssh "${O[@]}" -W 127.0.0.1:22 "$U_ENR@$HOST" 2>&1 </dev/null | tail -2); has "invite key: no port forwarding to the server's own sshd" "$out" "orward"
@@ -743,6 +777,18 @@ rm -f "$(dirname "$PCBIN")"/../logs/_enroll/diag-unenrolled-pc-*.json 2>/dev/nul
 out=$($PC); hasnt "no leftovers in pc list" "$out" "pcr-selftest"
 LEFT1=$(ls /tmp/pcr-live-test-*.bin 2>/dev/null | wc -l)
 [ "$LEFT1" -le "$LEFT0" ] && ok "no /tmp/pcr-live-test-*.bin file was left behind by the live test" || bad "the live test left temporary files in /tmp" "($LEFT0 before, $LEFT1 after)"
+cleanup                                                                                     # v2.2.1: همان پاک‌سازیِ پایانیِ trap، همین‌جا تا بتوانیم نتیجه‌اش را بسنجیم (تکرارپذیر است)
+WAU1=$(ls -d /tmp/pcr-wau-* 2>/dev/null | wc -l)
+[ "$WAU1" -le "$WAU0" ] && [ ! -e "$PCR_WAU_DIR" ] && ok "no /tmp/pcr-wau-* folder was left behind (the want_agent_update test works under \$T/wau, which the clean-up removes)" || bad "the test left /tmp/pcr-wau-* folders" "($WAU0 before, $WAU1 after)"
+left=$(python3 - "$PCBIN" "$RID" <<'PYEOF'
+import os, sqlite3, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+db = os.path.join(L.RD_DIR, "db_v2.sqlite3")
+print(len([r for r in sqlite3.connect(db, timeout=10).execute("SELECT id FROM peer WHERE id = ?", (sys.argv[2],))]) if os.path.isfile(db) else 0)
+PYEOF
+)
+[ "$left" = 0 ] && ok "the stand-in's synthetic RustDesk id ($RID) is gone from the hbbs database after the run" || bad "the synthetic RustDesk id is still in the hbbs database" "($RID)"
 # پوشهٔ موقتِ خودِ آزمون (کلیدهای کامپیوترِ ساختگی) در پایانِ آزمونِ موفق پاک می‌شود (در شکست برای بررسی می‌ماند)؛ فقط دو مسیرِ شناخته‌شده پاک می‌شود
 case "$T" in
   /tmp/pct|*/sbx/t) if [ "$FAIL" = 0 ]; then cleanup; rm -rf "$T"; [ ! -e "$T" ] && ok "the test's own scratch folder (the stand-in's keys) is removed" || bad "the test's scratch folder is still there" "($T)"; fi ;;

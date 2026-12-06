@@ -14,7 +14,7 @@ rem      "fix it" repairs what can be repaired from afar
 rem  Every problem is explained in Persian with a code, what to do, what to install and a "fix it" button. Log: %LOCALAPPDATA%\PCRemoteController\logs
 rem  State: %LOCALAPPDATA%\PCRemoteController (the computer list is stored encrypted for this Windows user, DPAPI). Remove: delete that folder.
 rem  Options: (none) = window | setup | list | screen NAME | run NAME COMMAND | put NAME LOCAL REMOTE | get NAME REMOTE LOCAL | diagnose [NAME]
-rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun [put|get|run|screen NAME ...: prints the exact command lines, runs nothing] | shot FILE.png
+rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun [put|get|run|screen NAME ...: prints the exact command lines, runs nothing] | shot FILE.png (v2.2.1: the picture is drawn in memory - no window appears on screen)
 rem  (a path with spaces goes in double quotes:  put NAME "C:\my files\a.txt" "C:/Users/me/My Documents/a.txt")
 rem ======================================================================================================
 setlocal
@@ -92,7 +92,7 @@ $Tokens = @(Split-Args "$env:PCR_ARGS")
 $DryRun = ($Tokens -contains 'dryrun')
 $NoGui = (($Tokens -contains 'nogui') -or ($env:PCR_NOGUI -eq '1'))        # «nogui»: هیچ پنجره/ترمینال/RustDesk ِ گرافیکی باز نمی‌شود (آزمونِ بی‌مزاحمت)؛ فقط متن چاپ می‌شود
 $Cmd = $Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' } | Select-Object -First 1
-# حالت‌های خطِ فرمان پنجره باز نمی‌کنند (فقط متن)؛ پنجره فقط در حالتِ بدونِ آرگومان و shot هست
+# حالت‌های خطِ فرمان پنجره باز نمی‌کنند (فقط متن)؛ پنجره فقط در حالتِ بدونِ آرگومان هست (shot هم فقط در حافظه می‌کشد و هیچ پنجره‌ای نشان نمی‌دهد)
 $Silent = ($Cmd -in @('setup', 'list', 'screen', 'run', 'put', 'get', 'diagnose', 'doctor', 'rdsetup', 'selftest'))
 
 @@COMMON_PS@@
@@ -875,8 +875,27 @@ function Show-CommandForm($c, $owner) {
 }
 
 # ---------------------------------------------------------------- پنجرهٔ اصلی --------------------------------------------------
+# عکسِ یک فرم را در PNG می‌گذارد «بی‌آنکه هیچ پنجره‌ای دیده شود» (حالتِ `shot`؛ قانونِ مالک: روی صفحهٔ او پنجرهٔ آزمون نه). فرم هرگز Show نمی‌شود: فقط دستگیرهٔ ویندوزِ
+# خودِ فرم و (با CreateControl ِ درونیِ WinForms که Visible را نادیده می‌گیرد) دستگیرهٔ همهٔ کنترل‌هایش ساخته و با DrawToBitmap (پیامِ WM_PRINT) در حافظه کشیده می‌شود؛
+# برای اطمینان فرم بیرون از صفحه (-۳۲۰۰۰)، شفاف (Opacity 0)، بی‌نشانه در نوار وظیفه و بدونِ TopMost هم هست. ورودی: فرم و مسیرِ PNG؛ خروجی: ندارد (فایل را می‌نویسد
+# و پوشهٔ مقصد را اگر نبود می‌سازد). اگر CreateControl در نسخهٔ .NET نبود فقط دستگیرهٔ خودِ فرم ساخته می‌شود (عکس بی‌کنترل؛ باز هم پنجره‌ای نشان داده نمی‌شود).
+function Render-FormShot($f, $path) {
+    $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(-32000, -32000); $f.ShowInTaskbar = $false; $f.TopMost = $false; $f.Opacity = 0
+    $null = $f.Handle
+    $cc = [Windows.Forms.Control].GetMethod('CreateControl', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([bool]), $null)
+    if ($cc) { [void]$cc.Invoke($f, @($true)) }
+    $f.PerformLayout()
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $bmp = New-Object Drawing.Bitmap($f.Width, $f.Height)
+    try {
+        $f.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $f.Width, $f.Height)))
+        $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+}
+
 # پنجرهٔ اصلی: فهرستِ کامپیوترها (وضعیت، از کی، سلامت، آخرین خطا) و دکمه‌های تصویر / خط فرمان / انتقال فایل / فرمانِ تکی / RDP / عیب‌یابی / تازه‌سازی.
-# با $shotPath فقط عکسِ پنجره را در PNG می‌گذارد.
+# با $shotPath فقط عکسِ پنجره را در PNG می‌گذارد — بی‌آنکه پنجره‌ای دیده شود (Render-FormShot؛ v2.2.1: پیش‌تر Show ِ دیدنی بود).
 function Show-Main($shotPath) {
     Ensure-WinForms
     $fg = [Drawing.Color]::FromArgb(230, 232, 238)
@@ -981,10 +1000,8 @@ function Show-Main($shotPath) {
 
     & $refresh
     if ($shotPath) {
-        $f.Show(); $f.Refresh(); [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 400; [Windows.Forms.Application]::DoEvents()
-        $bmp = New-Object Drawing.Bitmap($f.Width, $f.Height)
-        $f.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $f.Width, $f.Height)))
-        $bmp.Save($shotPath, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); $f.Close(); $f.Dispose()
+        Render-FormShot $f $shotPath
+        $f.Dispose()
         Say ('screenshot: ' + $shotPath)
         return 0
     }

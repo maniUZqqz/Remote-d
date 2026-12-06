@@ -8,6 +8,7 @@
 (tests/sandbox.sh): همان کد، با کاربران و پوشه‌ها و sshd ِ آزمایشی، بدونِ دست زدن به سرورِ زنده.
   PCR_BASE (پوشهٔ مخزن؛ پیش‌فرض والدِ bin)  PCR_PUBLIC_HOST  PCR_SSH_PORT  PCR_USER_TUNNEL/ENROLL/CTL
   PCR_ADMIN  PCR_KNOWN  PCR_HOST_KEY  PCR_RD_DIR  PCR_RD_HOST  PCR_RD_PORT  PCR_RD_RELAY_PORT  PCR_SUDO
+  PCR_ENROLL_KEYS  PCR_TUNNEL_KEYS  PCR_CTL_KEYS (v2.2.1: مسیرِ فایل‌های authorized_keys؛ فقط برای آزمونِ «چک‌اوتِ دوم» بی‌دست‌زدن به فایلِ زنده)
 هیچ رازی در این فایل نیست؛ رازها (کلیدها، رمزِ RustDesk) فقط در nodes/ و ctl/ می‌مانند (۷۰۰، فقط root).
 
 نسخهٔ «همه‌چیز خودکار» (Remote-d بخشِ ۲) این‌ها را هم دارد: قفلِ فایلِ nodes/ (node_lock/node_patch)، فهرستِ خطاهای فارسی
@@ -66,9 +67,10 @@ SSH_PORT = int(os.environ.get("PCR_SSH_PORT", "22"))
 TUNNEL_USER = os.environ.get("PCR_USER_TUNNEL", "pcremote")
 ENROLL_USER = os.environ.get("PCR_USER_ENROLL", "pcenroll")
 CTL_USER = os.environ.get("PCR_USER_CTL", "pcctl")
-ENROLL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % ENROLL_USER
-TUNNEL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % TUNNEL_USER
-CTL_KEYS = "/var/lib/%s/.ssh/authorized_keys" % CTL_USER
+# فایل‌های authorized_keys ِ سه کاربر (v2.2.1: برای آزمون با PCR_ENROLL_KEYS / PCR_TUNNEL_KEYS / PCR_CTL_KEYS قابلِ جایگزینی است؛ روی سرورِ زنده همان مسیرِ ثابت)
+ENROLL_KEYS = os.environ.get("PCR_ENROLL_KEYS") or "/var/lib/%s/.ssh/authorized_keys" % ENROLL_USER
+TUNNEL_KEYS = os.environ.get("PCR_TUNNEL_KEYS") or "/var/lib/%s/.ssh/authorized_keys" % TUNNEL_USER
+CTL_KEYS = os.environ.get("PCR_CTL_KEYS") or "/var/lib/%s/.ssh/authorized_keys" % CTL_USER
 KNOWN = os.environ.get("PCR_KNOWN", "/root/.ssh/pc_known_hosts")
 ADMIN = os.environ.get("PCR_ADMIN", "/root/.ssh/pc_admin")
 HOST_KEY = os.environ.get("PCR_HOST_KEY", "/etc/ssh/ssh_host_ed25519_key.pub")
@@ -107,6 +109,7 @@ RD_CLIENT_VERSION = PINS.get("RD_CLIENT_VERSION", "")
 RD_CLIENT_PATH = os.path.join(WINDOWS_DIR, RD_CLIENT_EXE) if RD_CLIENT_EXE else ""
 OPENSSH_ZIP_URL = PINS.get("OPENSSH_ZIP_URL", "")                      # نشانیِ عمومیِ بستهٔ OpenSSH (کنترلر اگر ssh نداشت از آن می‌گیرد)
 AGENT_VERSION = PINS.get("AGENT_VERSION", "2.0.0")                    # نسخهٔ «عاملِ» روی کامپیوتر (agent.ps1)؛ قدیمی‌تر ⇒ PCR-E207
+PC_VERSION = PINS.get("PC_REMOTE_VERSION", "2.2.1")                    # نسخهٔ کلِ بسته (pc version)؛ جدا از نسخهٔ عامل
 NODE_PREFIX = "node:"                                                 # پیشوندِ هویتِ «کانالِ کامپیوتر» در خطِ authorized_keys ِ pcenroll
 
 KEY_RE = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/]{60,100}={0,2})(?: [^\r\n]{0,120})?$")
@@ -180,6 +183,198 @@ def read_lines(path):
 def write_lines(path, lines, owner=None, mode=0o600):
     """فهرستِ خط‌ها را می‌نویسد (با newline پایانی؛ فهرستِ خالی = فایلِ خالی)."""
     write_atomic(path, "\n".join(lines) + ("\n" if lines else ""), mode=mode, owner=owner)
+
+
+# ---------------------------------------------------------------- authorized_keys: شناختنِ خط‌ها و نوشتنِ امن (v2.2.1) -----------------------
+# درسِ یک حادثهٔ واقعی: `pc list` از یک چک‌اوتِ دیگر (پوشهٔ stage) فایلِ زندهٔ pcenroll را بر اساسِ invites.json/nodes/ ِ «خودش» (که خالی بود) بازنویسی کرد
+# و همهٔ خط‌های زنده پاک شد (۸ دقیقه قطعی). از این پس هر خطِ این فایل‌ها «ردِ» چک‌اوتِ خودش را دارد (مسیرِ bin/pc-enroll در command=) و:
+#   ۱) هر خط فقط با «وضعیتِ همان چک‌اوتی» که در خطش آمده سنجیده می‌شود (invites.json و nodes/ ِ همان پوشه)؛ وضعیتِ آن خوانده نشود ⇒ خط می‌ماند؛
+#   ۲) خطی که شناخته نمی‌شود (دستی، قالبِ ناآشنا، چک‌اوتِ دیگر) هرگز پاک نمی‌شود؛
+#   ۳) هر نوشتن «اتمی» است (فایلِ موقت + rename) زیرِ قفل، با پشتیبانِ `.bak` (و ۳ نسخهٔ قدیمی‌تر)، و اگر خطی بی‌حساب گم شود نوشته نمی‌شود (KeyGuardError).
+class KeyGuardError(RuntimeError):
+    """نوشتنِ یک فایلِ authorized_keys رد شد چون خطی را بی‌حساب پاک می‌کرد یا فایلِ فعلی خوانده نمی‌شد. هیچ‌چیز نوشته نشده است."""
+
+
+_KEYLINE_RE = re.compile(r'^(?P<opts>restrict[^ ]*,)command="(?P<cmd>(?:[^"\\]|\\.)*)"\s+(?P<algo>ssh-ed25519)\s+'
+                         r'(?P<body>[A-Za-z0-9+/]{60,100}={0,2})\s+(?P<tag>(?:pc-invite|pc-node|pc-ctl):\S+)\s*$')
+_CMD_RE = re.compile(r'^(?:\S+\s+)*?(?P<base>/\S*?)/bin/(?P<tool>pc-enroll|pc-ctl)\s+(?P<ident>[^\s\\"]+)')
+_TAG_KIND = {"pc-invite": "invite", "pc-node": "node", "pc-ctl": "ctl"}
+
+
+def key_line_info(ln):
+    """یک خطِ authorized_keys را می‌شناسد: برمی‌گرداند {kind: invite|node|ctl، name (شناسهٔ دعوت/نامِ کامپیوتر/شناسهٔ کنترلر)، base (پوشهٔ چک‌اوتی که
+    خط به bin/pc-enroll ِ آن اشاره می‌کند)، algo، body، line} یا None اگر خط «شکلِ شناخته‌شده» ندارد (دستی/ناآشنا/تونل). شکل: گزینه‌های restrict…،
+    command="<sudo> BASE/bin/pc-enroll|pc-ctl هویت …" KEY و برچسبِ پایانی pc-invite:ID | pc-node:NAME | pc-ctl:ID؛ هویتِ داخلِ command باید با برچسب بخواند."""
+    m = _KEYLINE_RE.match((ln or "").strip())
+    if not m:
+        return None
+    c = _CMD_RE.match(m.group("cmd"))
+    if not c:
+        return None
+    kind_tag, _, name = m.group("tag").partition(":")
+    kind = _TAG_KIND[kind_tag]
+    want_tool = "pc-ctl" if kind == "ctl" else "pc-enroll"
+    want_ident = (NODE_PREFIX + name) if kind == "node" else name
+    if c.group("tool") != want_tool or c.group("ident") != want_ident or not name:
+        return None
+    return {"kind": kind, "name": name, "base": c.group("base"), "algo": m.group("algo"), "body": m.group("body"), "line": ln}
+
+
+def same_base(a, b):
+    """آیا دو مسیرِ چک‌اوت یک پوشه‌اند؟ (بی‌توجه به «/» ِ پایانی و پیوندِ نمادین)"""
+    return os.path.normpath(a) == os.path.normpath(b) or os.path.realpath(a) == os.path.realpath(b)
+
+
+def enroll_key_line(base, ident, algo, body, tag):
+    """خطِ «قالبِ فعلی» برای کلیدی که فقط pc-enroll را اجرا می‌کند: restrict + command (با sudo، هویت، درخواستِ ssh و IP ِ مبدأ ${SSH_CLIENT%% *}) + کلید + برچسب.
+    ident = شناسهٔ دعوت یا «node:NAME»؛ tag = «pc-invite:ID» یا «pc-node:NAME». (IP ِ مبدأ را قالبِ ۱۱/۱۶ نداشت ⇒ ping بی client_ip و probe رد می‌شد.)"""
+    return ('restrict,command="{sudo} {base}/bin/pc-enroll {ident} \\"${{SSH_ORIGINAL_COMMAND:-none}}\\" \\"${{SSH_CLIENT%% *}}\\"" '
+            '{algo} {body} {tag}').format(sudo=SUDO, base=base, ident=ident, algo=algo, body=body, tag=tag)
+
+
+def invite_line(iid, algo, body, base=None):
+    """خطِ authorized_keys ِ pcenroll برای یک دعوت (قالبِ فعلی)؛ base پیش‌فرض = چک‌اوتِ همین اجرا."""
+    return enroll_key_line(base or BASE, iid, algo, body, "pc-invite:%s" % iid)
+
+
+def node_line(name, algo, body, base=None):
+    """خطِ authorized_keys ِ pcenroll برای «کانالِ کامپیوتر» (قالبِ فعلی)."""
+    return enroll_key_line(base or BASE, NODE_PREFIX + name, algo, body, "pc-node:%s" % name)
+
+
+@contextlib.contextmanager
+def keys_lock(path):
+    """قفلِ انحصاریِ یک فایلِ authorized_keys (flock روی «<فایل>.lock» کنارش) تا خواندن⇐تغییر⇐نوشتنِ دو فرایند (pc، pc-enroll، pc-watch) هم را گم نکند."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                                   # بستنِ فایل قفل را هم رها می‌کند
+
+
+def read_keys_strict(path):
+    """خط‌های غیرخالیِ یک فایلِ کلید؛ فایلِ نبود ⇒ []؛ فایلِ هست ولی خوانده نمی‌شود ⇒ KeyGuardError (هرگز «خالی» فرض نمی‌شود تا رویش نوشته نشود)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        raise KeyGuardError("cannot read %s (%s): refusing to write over it" % (path, e))
+    return [ln for ln in text.splitlines() if ln.strip()]
+
+
+def _backup_keys(path, old_lines, owner):
+    """پیش از تغییر: محتوای فعلی را در «<فایل>.bak» می‌گذارد و نسخه‌های قدیمی‌تر را یک پله جابه‌جا می‌کند (.bak.1 .bak.2 .bak.3؛ قدیمی‌ترین می‌افتد).
+    فقط وقتی فایلِ کنونی خطی دارد. مجوز ۶۰۰ و مالکِ همان کاربر؛ sshd این فایل‌ها را نمی‌خواند."""
+    if not old_lines:
+        return
+    for i in (3, 2, 1):
+        src = path + (".bak" if i == 1 else ".bak.%d" % (i - 1))
+        if os.path.exists(src):
+            os.replace(src, path + ".bak.%d" % i)
+    write_atomic(path + ".bak", "\n".join(old_lines) + "\n", mode=0o600, owner=owner)
+
+
+def edit_keys(path, fn, owner=None, mode=0o600):
+    """تنها راهِ تغییرِ یک فایلِ authorized_keys: زیرِ قفل می‌خواند، fn(خط‌های فعلی) را صدا می‌زند که (خط‌های تازه، خط‌هایی که اجازهٔ پاک‌شدن دارند) را
+    برمی‌گرداند. اگر خطی از فایلِ فعلی در «تازه‌ها» نباشد و در «مجازِ پاک‌شدن» هم نباشد ⇒ KeyGuardError و هیچ‌چیز نوشته نمی‌شود. اگر چیزی عوض نشده
+    نمی‌نویسد (بی‌پشتیبانِ بیهوده)؛ وگرنه پشتیبان (.bak) + نوشتنِ اتمی. True اگر نوشت."""
+    with keys_lock(path):
+        old = read_keys_strict(path)
+        new, may_drop = fn(list(old))
+        new, may_drop = list(new), set(may_drop or ())
+        lost = [ln for ln in old if ln not in new and ln not in may_drop]
+        if lost:
+            raise KeyGuardError("refusing to drop %d key line(s) in %s that nothing accounts for (first ends with: %s)"
+                                % (len(lost), path, lost[0].split()[-1][:40]))
+        if new == old:
+            return False
+        _backup_keys(path, old, owner)
+        write_lines(path, new, owner=owner, mode=mode)
+        return True
+
+
+def base_state(base):
+    """وضعیتِ «چک‌اوتِ base» که خط‌های کلیدِ آن را توجیه می‌کند: {alive: مجموعهٔ دعوت‌های زنده (invites.json)، nodes: مجموعهٔ نامِ کامپیوترهای ثبت‌شده
+    (nodes/*.json)}؛ یا None اگر هر یک از این دو خوانده نشود (فایل/پوشه نیست یا JSON خراب است) — یعنی «نمی‌توانم بگویم» ⇒ هیچ خطِ آن چک‌اوت پاک نمی‌شود.
+    (JSON ِ خراب یا نبودنِ فایل هرگز «هیچ دعوتی نیست» حساب نمی‌شود؛ مقدارِ ناخوانایِ expires هم «زنده» است.)"""
+    inv = read_json(os.path.join(base, "invites.json"), None)
+    nd = os.path.join(base, "nodes")
+    if not isinstance(inv, dict) or not os.path.isdir(nd):
+        return None
+    now = time.time()
+    alive = set()
+    for k, v in inv.items():
+        try:
+            live = float((v or {}).get("expires", 0)) > now
+        except (TypeError, ValueError, AttributeError):
+            live = True
+        if live:
+            alive.add(k)
+    return {"alive": alive, "nodes": {f[:-5] for f in os.listdir(nd) if f.endswith(".json")}}
+
+
+def dead_key_lines(lines):
+    """از میانِ خط‌ها آن‌هایی که «با اطمینان مرده‌اند» (دعوتِ منقضی/باطل یا کانالِ کامپیوترِ حذف‌شده) برمی‌گرداند؛ هر خط با وضعیتِ چک‌اوتی که در خودش آمده
+    سنجیده می‌شود، نه لزوماً چک‌اوتِ این اجرا. هرچه شناخته نشود یا وضعیتش خوانده نشود مرده حساب نمی‌شود."""
+    states, dead = {}, []
+    for ln in lines:
+        info = key_line_info(ln)
+        if not info or info["kind"] == "ctl":
+            continue
+        if info["base"] not in states:
+            states[info["base"]] = base_state(info["base"])
+        st = states[info["base"]]
+        if st is None:
+            continue                                   # وضعیتِ آن چک‌اوت خوانده نمی‌شود ⇒ نمی‌توان گفت مرده است
+        if info["kind"] == "invite" and info["name"] not in st["alive"]:
+            dead.append(ln)
+        elif info["kind"] == "node" and info["name"] not in st["nodes"]:
+            dead.append(ln)
+    return dead
+
+
+def current_line(info):
+    """خطِ «قالبِ فعلی» همتای یک خطِ شناخته‌شده (همان کلید، همان هویت، همان چک‌اوتی که در خودِ خط آمده)؛ برای خطِ کنترلر None."""
+    if info["kind"] == "invite":
+        return invite_line(info["name"], info["algo"], info["body"], info["base"])
+    if info["kind"] == "node":
+        return node_line(info["name"], info["algo"], info["body"], info["base"])
+    return None
+
+
+def keys_report(lines=None):
+    """شمارشِ خط‌های فایلِ pcenroll برای `pc keys`: {total، own (به چک‌اوتِ این اجرا)، other (به چک‌اوتِ دیگر؛ {مسیر: تعداد})، unknown (شکلِ ناشناخته)،
+    old_format (خط‌های این چک‌اوت که قالبِ فعلی را ندارند)، dead (مرده‌هایی که prune_invites پاک می‌کرد)}. فقط می‌خواند."""
+    lines = read_keys_strict(ENROLL_KEYS) if lines is None else lines
+    r = {"total": len(lines), "own": 0, "other": {}, "unknown": 0, "old_format": 0, "dead": len(dead_key_lines(lines))}
+    for ln in lines:
+        info = key_line_info(ln)
+        if not info:
+            r["unknown"] += 1
+        elif same_base(info["base"], BASE):
+            r["own"] += 1
+            cur = current_line(info)
+            if cur and ln.strip() != cur:
+                r["old_format"] += 1
+        else:
+            r["other"][info["base"]] = r["other"].get(info["base"], 0) + 1
+    return r
+
+
+def base_mismatch_note():
+    """متنِ هشدار اگر خط‌های کلیدِ pcenroll همه به چک‌اوتِ «دیگری» اشاره می‌کنند (یعنی این اجرا از یک نسخهٔ غیرزنده است)؛ وگرنه ''. فقط می‌گوید؛ چیزی تغییر نمی‌دهد."""
+    try:
+        r = keys_report()
+    except KeyGuardError:
+        return ""
+    if r["other"] and r["own"] == 0:
+        return ("note: the invitation/node key lines in %s belong to another checkout (%s); this copy (%s) never removes lines it does not own"
+                % (ENROLL_KEYS, ", ".join(sorted(r["other"])), BASE))
+    return ""
 
 
 def slug(computer):
@@ -313,6 +508,12 @@ def up(port):
     return bool(banner("127.0.0.1", port, 3))
 
 
+def banner_patient(host, port, timeout=3, patient=8):
+    """مثلِ `banner` ولی برای خطِ پرتلفات: اگر بنرِ اولِ کوتاه (timeout ثانیه) نیامد یک بار دیگر با مهلتِ بلند (patient ثانیه) می‌پرسد (مثلِ pc-watch)؛
+    تا یک بنرِ دیرکرده «تونل بالا نیست» حساب نشود و تونلِ سالم دوباره راه نیفتد. اگر کسی اصلاً گوش نمی‌دهد (refused) هر دو بار فوری تمام می‌شود."""
+    return banner(host, port, timeout) or banner(host, port, patient)
+
+
 def _tunnel_uid():
     """شناسهٔ عددیِ کاربرِ تونل (pcremote؛ در جعبهٔ آزمایش pcrt-tun) یا None اگر نیست."""
     try:
@@ -424,20 +625,32 @@ def ssh_run(n, command, timeout=120, via=None, stdin=None):
 def invites_alive():
     """دعوت‌های هنوز معتبر {id: {expires, created, kind}}."""
     now = time.time()
-    return {k: v for k, v in read_json(INVITES, {}).items() if float(v.get("expires", 0)) > now}
+    raw = read_json(INVITES, {})
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(v, dict) and float(v.get("expires", 0)) > now}
 
 
 def prune_invites():
-    """دعوت‌های منقضی/باطل را از invites.json، از authorized_keys ِ pcenroll، از invites/ و از out/ پاک می‌کند؛ زنده‌ها را برمی‌گرداند."""
-    inv = read_json(INVITES, {})
+    """دعوت‌های منقضی/باطل را از invites.json، از authorized_keys ِ pcenroll، از invites/ و از out/ پاک می‌کند؛ زنده‌ها را برمی‌گرداند.
+    v2.2.1 (ایمنی): خط‌های کلیدِ pcenroll با «وضعیتِ همان چک‌اوتی که در خطشان آمده» سنجیده می‌شوند (`dead_key_lines`)، نه با invites.json/nodes/ ِ هر
+    چک‌اوتی که این کد از آن اجرا می‌شود؛ خطِ ناشناخته یا از چک‌اوتِ دیگر یا با وضعیتِ ناخواناً هرگز پاک نمی‌شود. نوشتنِ فایل اتمی و زیرِ قفل است
+    با پشتیبانِ .bak؛ اگر خطی بی‌حساب گم می‌شد (KeyGuardError) چیزی نوشته نمی‌شود و هشدار به stderr می‌رود. فایل‌های invites.json، invites/ و out/ فقط
+    وقتی پاکسازی می‌شوند که invites.json «خوانده شده» باشد (JSON ِ خراب = «همه‌چیز منقضی» نیست)."""
+    raw = read_json(INVITES, None)
     alive = invites_alive()
-    lines = read_lines(ENROLL_KEYS)
-    names = {n.get("name") for n in nodes()}
-    keep = [ln for ln in lines if any(ln.rstrip().endswith(" pc-invite:%s" % k) for k in alive)
-            or any(ln.rstrip().endswith(node_key_marker(nm)) for nm in names if nm)]       # خطِ «کانالِ کامپیوتر» تا وقتی کامپیوتر هست می‌ماند
-    if keep != lines:
-        write_lines(ENROLL_KEYS, keep, owner=ENROLL_USER)
-    if alive != inv:
+
+    def fn(lines):
+        """خط‌های «با اطمینان مرده» را کنار می‌گذارد؛ همان‌ها تنها خط‌های مجازِ پاک‌شدن‌اند."""
+        dead = dead_key_lines(lines)
+        return [ln for ln in lines if ln not in dead], dead
+    try:
+        edit_keys(ENROLL_KEYS, fn, owner=ENROLL_USER)
+    except KeyGuardError as e:
+        print("warning: %s - the key file was left as it is" % e, file=sys.stderr)
+    if not isinstance(raw, dict):
+        return alive                                   # invites.json نیست یا خراب است: چیزی (فایلِ دعوت/کلید) پاک نمی‌شود
+    if alive != raw:
         write_atomic(INVITES, json.dumps(alive, indent=1))
     for f in os.listdir(INVITE_DIR) if os.path.isdir(INVITE_DIR) else []:
         if f.split(".")[0] not in alive:
@@ -449,6 +662,34 @@ def prune_invites():
     return alive
 
 
+def upgrade_invite_lines(dry_run=False):
+    """خط‌های pc-invite/pc-node ِ «همین چک‌اوت» را که قالبِ قدیمی دارند (مثلاً قالبِ ۱۱/۱۶ بدونِ IP ِ مبدأ: ping بی client_ip و probe رد) به قالبِ فعلی
+    بازنویسی می‌کند — **بدونِ تغییرِ کلید، شناسهٔ دعوت و اعتبارِ آن** (فقط بخشِ command=…). پیش از نوشتن پشتیبانِ .bak ساخته می‌شود؛ اگر کلید یا برچسبِ
+    یک خط با نسخهٔ تازه‌اش نخواند، آن خط رد می‌شود (KeyGuardError). خط‌های چک‌اوتِ دیگر و ناشناخته دست نمی‌خورند. برمی‌گرداند فهرستِ (نوع, هویت)
+    ِ بازنویسی‌شده‌ها (با dry_run فقط همان فهرست، بی‌نوشتن)."""
+    todo = []
+
+    def fn(lines):
+        """خط‌های قدیمی را با همتای فعلی‌شان عوض می‌کند (جای خط می‌ماند)؛ جایگزین‌شده‌ها «مجازِ پاک‌شدن» هستند."""
+        new, replaced = [], []
+        for ln in lines:
+            info = key_line_info(ln)
+            cur = current_line(info) if info and info["kind"] != "ctl" and same_base(info["base"], BASE) else None
+            if cur and ln.strip() != cur:
+                again = key_line_info(cur)
+                if (again["algo"], again["body"], again["kind"], again["name"]) != (info["algo"], info["body"], info["kind"], info["name"]):
+                    raise KeyGuardError("internal error: the upgraded line would change the key or the id of %s" % info["name"])
+                new.append(cur)
+                replaced.append(ln)
+                todo.append((info["kind"], info["name"]))
+            else:
+                new.append(ln)
+        return (lines if dry_run else new), replaced
+
+    edit_keys(ENROLL_KEYS, fn, owner=ENROLL_USER)
+    return todo
+
+
 # ---------------------------------------------------------------- کانالِ کامپیوتر (بعد از نصب) --------------------------------------
 def node_key_marker(name):
     """پسوندِ خطِ authorized_keys ِ pcenroll برای «کانالِ» یک کامپیوتر."""
@@ -458,19 +699,33 @@ def node_key_marker(name):
 def set_node_key(name, key_line):
     """کلیدِ تونلِ کامپیوتر (ssh-ed25519 KEY) را «کانالِ کامپیوتر» هم می‌کند: همان کلید با کاربرِ pcenroll می‌تواند فقط
     `pc-enroll node:NAME` را (گزارشِ سلامت، لاگ، پروب، ثبتِ RustDesk/مستقیم) اجرا کند — بعد از پایانِ مهلتِ دعوت هم.
-    خطِ قبلیِ همان کامپیوتر جایگزین می‌شود."""
+    خطِ قبلیِ همان کامپیوتر جایگزین می‌شود (جایش می‌ماند)؛ هیچ خطِ دیگری دست نمی‌خورد (`edit_keys`: قفل، .bak، نگهبان)."""
     algo, body = key_line.split()[:2]
     marker = node_key_marker(name)
-    lines = [ln for ln in read_lines(ENROLL_KEYS) if not ln.rstrip().endswith(marker)]
-    lines.append('restrict,command="{sudo} {base}/bin/pc-enroll {prefix}{name} \\"${{SSH_ORIGINAL_COMMAND:-none}}\\" \\"${{SSH_CLIENT%% *}}\\"" '
-                 '{algo} {body}{marker}'.format(sudo=SUDO, base=BASE, prefix=NODE_PREFIX, name=name, algo=algo, body=body, marker=marker))
-    write_lines(ENROLL_KEYS, lines, owner=ENROLL_USER)
+    fresh = node_line(name, algo, body)
+
+    def fn(lines):
+        """خطِ همین کامپیوتر را (برچسبِ pc-node:NAME) با خطِ تازه عوض می‌کند یا اگر نبود به انتها می‌افزاید."""
+        mine = [ln for ln in lines if ln.rstrip().endswith(marker)]
+        if not mine:
+            return lines + [fresh], []
+        out, put = [], False
+        for ln in lines:
+            if ln in mine:
+                if not put:
+                    out.append(fresh)
+                    put = True
+            else:
+                out.append(ln)
+        return out, mine
+    edit_keys(ENROLL_KEYS, fn, owner=ENROLL_USER)
 
 
 def drop_node_key(name):
-    """«کانالِ» یک کامپیوتر را برمی‌دارد (pc remove)."""
+    """«کانالِ» یک کامپیوتر را برمی‌دارد (pc remove): فقط خط(های) با برچسبِ pc-node:NAME."""
     marker = node_key_marker(name)
-    write_lines(ENROLL_KEYS, [ln for ln in read_lines(ENROLL_KEYS) if not ln.rstrip().endswith(marker)], owner=ENROLL_USER)
+    edit_keys(ENROLL_KEYS, lambda lines: ([ln for ln in lines if not ln.rstrip().endswith(marker)], [ln for ln in lines if ln.rstrip().endswith(marker)]),
+              owner=ENROLL_USER)
 
 
 # ---------------------------------------------------------------- فهرستِ خطاهای فارسی ----------------------------------------
@@ -754,14 +1009,25 @@ def sync_ctl_keys():
             if o and o not in opens:
                 opens.append(o)
     opens = ",".join(opens)
-    lines = []
+    lines, ids = [], set()
     for c in controllers():
         m = KEY_RE.match(c.get("pubkey", ""))
         if not m:
             continue
+        ids.add(c.get("id"))
         lines.append('restrict,port-forwarding,%s,command="%s %s/bin/pc-ctl %s \\"${SSH_ORIGINAL_COMMAND:-none}\\" \\"${SSH_CLIENT%%%% *}\\"" %s %s pc-ctl:%s'
                      % (opens, SUDO, BASE, c.get("id"), m.group(1), m.group(2), c.get("id")))
-    write_lines(CTL_KEYS, lines, owner=CTL_USER)
+
+    def fn(old):
+        """خط‌های کنترلرِ «همین چک‌اوت» (و خطِ هر کنترلری که اینجا ثبت است) را از نو می‌سازد؛ خط‌های چک‌اوتِ دیگر و ناشناخته (دستی) می‌مانند.
+        (v2.2.1: پیش‌تر کلِ فایل از ctl/ ِ این چک‌اوت ساخته می‌شد و چک‌اوتِ دیگری همهٔ کلیدهای کنترلرِ زنده را پاک می‌کرد.)"""
+        mine = []
+        for ln in old:
+            info = key_line_info(ln)
+            if info and info["kind"] == "ctl" and (same_base(info["base"], BASE) or info["name"] in ids):
+                mine.append(ln)
+        return [ln for ln in old if ln not in mine] + lines, mine
+    edit_keys(CTL_KEYS, fn, owner=CTL_USER)
 
 
 def direct_allow_ips(max_age_days=30, limit=10, include_selftest=False):
@@ -1038,6 +1304,61 @@ def rd_online(ids):
         return rdproto.online(RD_HOST, RD_PORT, ids)
     except (OSError, ValueError, ConnectionError):
         return {i: None for i in ids}
+
+
+FAKE_RD_ID_RE = re.compile(r"^pcrt[0-9a-f]{8}$")      # شناسهٔ ساختگیِ آزمون (rdproto.register بدونِ شناسه: «pcrt» + ۸ هگز)؛ کلاینتِ واقعی هرگز چنین شناسه‌ای ندارد
+
+
+def rd_forget_test_ids(ids=None, dry_run=False):
+    """شناسه‌های ساختگیِ آزمون (`pcrt` + ۸ هگز؛ `FAKE_RD_ID_RE`) را از پایگاهِ hbbs (RD_DIR/db_v2.sqlite3) پاک می‌کند: آزمون‌ها با rdproto.register چنین
+    شناسه‌ای می‌سازند و تا پیش از v2.2.1 همیشه در پایگاه می‌ماند. ids=None ⇒ همهٔ شناسه‌های ساختگیِ پایگاه؛ وگرنه فقط همین‌ها (به شرطِ شکلِ ساختگی).
+    شناسهٔ ثبت‌شدهٔ هر کامپیوترِ واقعی (nodes/*.json: rd.id) هرگز پاک نمی‌شود، و `pcrdoctor` ِ ثابتِ `pc rd` هم نه. پایگاه با sqlite و مهلتِ ۱۰ ثانیه باز می‌شود
+    (hbbs همزمان با آن کار می‌کند؛ WAL)؛ اگر root فایل‌های -wal/-shm را ساخته باشد مالکشان به مالکِ پایگاه برمی‌گردد تا hbbs بعد از ری‌استارت بتواند بازشان کند.
+    برمی‌گرداند تعدادِ شناسه‌های پاک‌شده (یا قابلِ پاک‌شدن با dry_run)؛ نبودنِ پایگاه ⇒ 0."""
+    import sqlite3
+
+    db = os.path.join(RD_DIR, "db_v2.sqlite3")
+    if not os.path.isfile(db):
+        return 0
+    keep = {(n.get("rd") or {}).get("id") for n in nodes()}
+    con = sqlite3.connect(db, timeout=10)
+    try:
+        have = [r[0] for r in con.execute("SELECT id FROM peer")]
+        want = [i for i in have if FAKE_RD_ID_RE.match(i or "") and i not in keep and (ids is None or i in set(ids))]
+        if want and not dry_run:
+            with con:
+                con.executemany("DELETE FROM peer WHERE id = ?", [(i,) for i in want])
+    finally:
+        con.close()
+    try:
+        st = os.stat(db)
+        for suffix in ("-wal", "-shm"):
+            side = db + suffix
+            if os.path.exists(side) and os.stat(side).st_uid != st.st_uid:
+                os.chown(side, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    return len(want)
+
+
+def tidy_test_leftovers(dry_run=False, min_age=3600):
+    """بازماندهٔ آزمون‌ها را پاک می‌کند (`pc tidy`؛ install.sh هم صدا می‌زند): شناسه‌های ساختگیِ hbbs (`rd_forget_test_ids`) و پوشه‌های `/tmp/pcr-wau-*` ِ
+    قدیمی‌تر از min_age ثانیه (پوشهٔ معمولیِ خودِ root، نه پیوندِ نمادین؛ فقط همین الگوی دقیقِ آزمونِ want_agent_update). برمی‌گرداند {rd_ids, tmp_dirs}."""
+    import glob
+    import shutil
+    import stat
+
+    gone = []
+    for d in sorted(glob.glob("/tmp/pcr-wau-*")):
+        try:
+            st = os.lstat(d)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and time.time() - st.st_mtime >= min_age:
+                gone.append(d)
+                if not dry_run:
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+    return {"rd_ids": rd_forget_test_ids(dry_run=dry_run), "tmp_dirs": len(gone)}
 
 
 def server_info():

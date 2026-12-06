@@ -131,20 +131,27 @@ def enroll(client_ip):
                  "administrator first runs:  pc remove %s" % (name, name))
         existed = bool(node.get("host_key"))
         port = node.get("port")
-        old_lines = L.read_lines(L.TUNNEL_KEYS)
-        if not port:
-            # پورتِ تازه: نه پورتِ کامپیوترِ دیگر، نه پورتی که یک خطِ کلیدِ دیگرِ تونل (مثلاً تونلِ پشتیبانِ خودِ مالک) گرفته، نه پورتِ در حالِ گوش‌دادن
-            port = L.alloc_tunnel_port(old_lines, {n.get("port") for n in L.nodes()})
-        # ثبتِ دوباره روی کامپیوترِ ثبت‌شده (نصبِ دوباره بعد از `remove` روی خودِ کامپیوتر، یا ثبتِ دستیِ قبلی با همان کلیدِ میزبان): خطِ قدیمیِ تونلِ
-        # همین کامپیوتر — چه با برچسبِ « pc:NAME» چه (ثبتِ دستی) فقط با permitlisten ِ همین پورت — پاک می‌شود و یک خطِ تازه جایش می‌آید؛ هرگز دو خط نمی‌ماند
         marker = " pc:%s" % name
-        want = 'permitlisten="127.0.0.1:%d"' % port
-        # فقط خطِ «همین کامپیوتر» پاک می‌شود: برچسبِ pc:NAME، یا (ثبتِ دستیِ بی‌برچسب) permitlisten ِ پورتِ خودش — آن هم فقط اگر رکوردِ این کامپیوتر از
-        # قبل بود؛ برای کامپیوترِ تازه پورتی که خطِ دیگری دارد اصلاً داده نمی‌شود، و آن خط هرگز دست نمی‌خورد
-        dropped = [ln for ln in old_lines if ln.rstrip().endswith(marker) or (existed and want in ln)]
-        lines = [ln for ln in old_lines if ln not in dropped]
-        lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
-        L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
+        res = {}
+
+        def mutate(old_lines):
+            """زیرِ قفلِ فایلِ کلیدها: پورتِ تازه (اگر لازم) و جایگزینیِ خطِ قدیمیِ همین کامپیوتر؛ فقط خطِ «همین کامپیوتر» مجازِ پاک‌شدن است."""
+            port_ = port
+            if not port_:
+                # پورتِ تازه: نه پورتِ کامپیوترِ دیگر، نه پورتی که یک خطِ کلیدِ دیگرِ تونل (مثلاً تونلِ پشتیبانِ خودِ مالک) گرفته، نه پورتِ در حالِ گوش‌دادن
+                port_ = L.alloc_tunnel_port(old_lines, {n.get("port") for n in L.nodes()})
+            # ثبتِ دوباره روی کامپیوترِ ثبت‌شده (نصبِ دوباره بعد از `remove` روی خودِ کامپیوتر، یا ثبتِ دستیِ قبلی با همان کلیدِ میزبان): خطِ قدیمیِ تونلِ
+            # همین کامپیوتر — چه با برچسبِ « pc:NAME» چه (ثبتِ دستی) فقط با permitlisten ِ همین پورت — پاک می‌شود و یک خطِ تازه جایش می‌آید؛ هرگز دو خط نمی‌ماند
+            want = 'permitlisten="127.0.0.1:%d"' % port_
+            # فقط خطِ «همین کامپیوتر» پاک می‌شود: برچسبِ pc:NAME، یا (ثبتِ دستیِ بی‌برچسب) permitlisten ِ پورتِ خودش — آن هم فقط اگر رکوردِ این کامپیوتر از
+            # قبل بود؛ برای کامپیوترِ تازه پورتی که خطِ دیگری دارد اصلاً داده نمی‌شود، و آن خط هرگز دست نمی‌خورد
+            dropped_ = [ln for ln in old_lines if ln.rstrip().endswith(marker) or (existed and want in ln)]
+            lines_ = [ln for ln in old_lines if ln not in dropped_]
+            lines_.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port_, tunnel.group(1), tunnel.group(2), marker))
+            res["port"], res["dropped"] = port_, dropped_
+            return lines_, dropped_
+        L.edit_keys(L.TUNNEL_KEYS, mutate, owner=L.TUNNEL_USER)
+        port, dropped = res["port"], res["dropped"]
         key_changed = any(("%s %s" % (tunnel.group(1), tunnel.group(2))) not in ln for ln in dropped)
         L.set_node_key(name, "%s %s" % (tunnel.group(1), tunnel.group(2)))     # از این پس خودِ کامپیوتر هم می‌تواند گزارش بدهد
         L.pin_host("127.0.0.1", port, host_line)                          # کلیدِ میزبانِ خودِ کامپیوتر: سنجاق، هرگز accept-new
@@ -179,7 +186,7 @@ def check(client_ip):
     node = L.node_load(CH["node"] or d.get("name"))
     if not node:
         fail("this computer is not enrolled")
-    b = L.banner("127.0.0.1", node["port"])
+    b = L.banner_patient("127.0.0.1", node["port"])        # v2.2.1: روی خطِ پرتلفات یک بنرِ دیرکرده «تونل بالا نیست» نشود (یک بار با مهلتِ ۸ ثانیه دوباره، مثلِ pc-watch)
     if not b:
         fail("the tunnel is not up yet")
     p = subprocess.run(["ssh"] + L.ssh_opts(node["port"]) + ["-l", node["user"], "127.0.0.1", "Write-Output pc-remote-ok"],

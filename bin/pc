@@ -25,6 +25,11 @@
                                  --log آخرین لاگِ فرستاده‌شدهٔ خودِ کامپیوتر؛ بدونِ NAME: همهٔ کامپیوترها + نصب‌های ناقام
     pc errors [--md]             فهرستِ کدهای خطا (کد ⇒ معنی ⇒ چه کنید)؛ --md خروجیِ Markdown (docs/ERRORS-fa.md)
     pc remove NAME               فراموش کردنِ یک کامپیوتر (کلیدِ تونلش از کار می‌افتد)
+    pc version                   نسخهٔ بسته و نسخهٔ عامل
+    pc keys                      (v2.2.1) خط‌های کلیدِ فایلِ pcenroll: چندتا مالِ همین چک‌اوت، چندتا مالِ چک‌اوتِ دیگر، ناشناخته، قدیمی‌قالب، مرده (فقط می‌خواند)
+    pc keys-upgrade [--dry-run]  (v2.2.1) خط‌های دعوت/کانالِ این چک‌اوت را که قالبِ قدیمی دارند (بدونِ IP ِ مبدأ) به قالبِ فعلی می‌برد؛ کلید، شناسه و اعتبار
+                                 همان می‌ماند؛ پیش از نوشتن پشتیبانِ .bak
+    pc tidy [--dry-run]          (v2.2.1) بازماندهٔ آزمون‌ها: شناسه‌های ساختگیِ pcrt… در پایگاهِ hbbs و پوشه‌های /tmp/pcr-wau-*
 
 هر کامپیوتر یک بار PC-Remote-Setup.bat را اجرا می‌کند: یک تونلِ SSH معکوس به این سرور (کاربر pcremote، فقط پورتِ خودش
 روی 127.0.0.1)، sshd ِ ویندوز فقط روی 127.0.0.1 ِ خودش؛ و RustDesk ِ وصل به سرورِ خودمان برای تصویر.
@@ -74,6 +79,9 @@ def known_hosts_line():
 def cmd_list(args):
     """فهرستِ کامپیوترها با وضعیتِ تونل/مستقیم/RustDesk؛ --gui رمز را هم می‌گوید؛ --json خروجیِ ماشینی."""
     alive = L.prune_invites()
+    note = L.base_mismatch_note()
+    if note:
+        print(note, file=sys.stderr)
     gui = "--gui" in args
     rows = L.computers_view(with_secrets=gui)
     if "--json" in args:
@@ -123,11 +131,8 @@ def make_invite(hours, kind):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pc-invite-" + iid, "-f", key], check=True)
     with open(key + ".pub", encoding="utf-8") as fh:
         algo, body = fh.read().split()[:2]
-    lines = L.read_lines(L.ENROLL_KEYS)
-    # کلیدِ دعوت فقط pc-enroll را (با sudo، با شناسهٔ دعوت و IPِ مبدأ) می‌تواند اجرا کند؛ نه چیزِ دیگر، نه forwarding، نه pty
-    lines.append('restrict,command="{sudo} {base}/bin/pc-enroll {iid} \\"${{SSH_ORIGINAL_COMMAND:-none}}\\" \\"${{SSH_CLIENT%% *}}\\"" '
-                 '{algo} {body} pc-invite:{iid}'.format(sudo=L.SUDO, base=L.BASE, iid=iid, algo=algo, body=body))
-    L.write_lines(L.ENROLL_KEYS, lines, owner=L.ENROLL_USER)
+    # کلیدِ دعوت فقط pc-enroll را (با sudo، با شناسهٔ دعوت و IPِ مبدأ) می‌تواند اجرا کند؛ نه چیزِ دیگر، نه forwarding، نه pty (قالبِ فعلی: pcrlib.invite_line)
+    L.edit_keys(L.ENROLL_KEYS, lambda lines: (lines + [L.invite_line(iid, algo, body)], []), owner=L.ENROLL_USER)
     inv = L.read_json(L.INVITES, {})
     expires = time.time() + hours * 3600
     inv[iid] = {"expires": expires, "created": time.time(), "kind": kind}
@@ -145,6 +150,9 @@ def make_invite(hours, kind):
 
 def cmd_invite(hours, kind):
     """`pc invite` / `pc invite-ctl`: فایل را می‌سازد و مسیر و انقضا را چاپ می‌کند."""
+    note = L.base_mismatch_note()
+    if note:
+        print(note, file=sys.stderr)
     if kind == "pc" and not L.rd_key():
         print("warning: the RustDesk server has no key yet (is pc-hbbs running?); the graphical part of the setup will be skipped",
               file=sys.stderr)
@@ -174,7 +182,8 @@ def cmd_remove(name):
     """فراموش کردنِ یک کامپیوتر: کلیدِ تونل، خطِ known_hosts (تونل و مستقیم)، رکورد؛ تونلِ زنده قطع می‌شود."""
     n = node(name)
     marker = " pc:%s" % n["name"]
-    L.write_lines(L.TUNNEL_KEYS, [ln for ln in L.read_lines(L.TUNNEL_KEYS) if not ln.rstrip().endswith(marker)], owner=L.TUNNEL_USER)
+    L.edit_keys(L.TUNNEL_KEYS, lambda lines: ([ln for ln in lines if not ln.rstrip().endswith(marker)], [ln for ln in lines if ln.rstrip().endswith(marker)]),
+                owner=L.TUNNEL_USER)                                       # فقط خطِ همین کامپیوتر (برچسبِ pc:NAME)
     L.unpin_host("127.0.0.1", n["port"])
     L.drop_node_key(n["name"])                                          # «کانالِ کامپیوتر» هم برود (دیگر گزارش نمی‌پذیرد)
     if n.get("direct"):
@@ -498,6 +507,40 @@ def cmd_errors(args):
     return 0
 
 
+# ---------------------------------------------------------------- کلیدها و پاک‌سازیِ آزمون (v2.2.1) ----------------------------------
+def cmd_keys():
+    """`pc keys`: شمارشِ خط‌های فایلِ authorized_keys ِ pcenroll بر حسبِ اینکه مالِ کدام چک‌اوت‌اند (فقط می‌خواند؛ هیچ‌چیز را عوض نمی‌کند)."""
+    r = L.keys_report()
+    print("key lines in %s: %d" % (L.ENROLL_KEYS, r["total"]))
+    print("  this checkout (%s): %d  (old command format: %d)" % (L.BASE, r["own"], r["old_format"]))
+    for base, n in sorted(r["other"].items()):
+        print("  another checkout (%s): %d  - never touched from here" % (base, n))
+    print("  unknown shape (hand-made): %d  - never touched" % r["unknown"])
+    print("  dead (expired invitation / removed computer): %d  - removed by the next `pc` in the checkout they belong to" % r["dead"])
+    return 0
+
+
+def cmd_keys_upgrade(args):
+    """`pc keys-upgrade [--dry-run]`: خط‌های قدیمی‌قالبِ این چک‌اوت را به قالبِ فعلی می‌برد (کلید/شناسه/اعتبار همان)؛ پیش از نوشتن .bak می‌سازد."""
+    dry = "--dry-run" in args
+    done = L.upgrade_invite_lines(dry_run=dry)
+    for kind, name in done:
+        print("%s %s %s" % ("would rewrite" if dry else "rewrote", kind, name))
+    if not done:
+        print("every invitation / computer-channel key line of this checkout is already in the current format")
+    elif not dry:
+        print("backup of the previous file: %s.bak" % L.ENROLL_KEYS)
+    return 0
+
+
+def cmd_tidy(args):
+    """`pc tidy [--dry-run]`: بازماندهٔ آزمون‌ها (شناسه‌های pcrt… در پایگاهِ hbbs، پوشه‌های /tmp/pcr-wau-*) را پاک می‌کند."""
+    dry = "--dry-run" in args
+    r = L.tidy_test_leftovers(dry_run=dry)
+    print("%s %d synthetic RustDesk id(s) in the hbbs database and %d /tmp/pcr-wau-* folder(s)" % ("would remove" if dry else "removed", r["rd_ids"], r["tmp_dirs"]))
+    return 0
+
+
 # ---------------------------------------------------------------- سرورِ RustDesk ---------------------------------------------
 def cmd_rd():
     """وضعیتِ سرورِ RustDesk: سرویس‌ها، کلید، پورت‌ها/ثبت/آنلاین/رلی (rdproto.doctor)، تعدادِ دستگاه‌های ثبت‌شده."""
@@ -525,6 +568,9 @@ def main(argv):
     if a0 in ("-h", "--help", "help"):
         print(__doc__)
         return 0
+    if a0 in ("version", "--version"):
+        print("PC Remote %s (agent %s)" % (L.PC_VERSION, L.AGENT_VERSION))
+        return 0
     if a0 == "list":
         return cmd_list(argv[1:])
     if a0 in ("invite", "invite-ctl"):
@@ -545,6 +591,12 @@ def main(argv):
         return cmd_ctl_remove(argv[1], push="--no-push" not in argv[2:])
     if a0 == "rd":
         return cmd_rd()
+    if a0 == "keys" and len(argv) == 1:
+        return cmd_keys()
+    if a0 == "keys-upgrade":
+        return cmd_keys_upgrade(argv[1:])
+    if a0 == "tidy":
+        return cmd_tidy(argv[1:])
     if a0 == "update-agents":
         return cmd_update_agents(argv[1:])
     if a0 == "doctor":

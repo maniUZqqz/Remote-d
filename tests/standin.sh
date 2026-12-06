@@ -50,6 +50,7 @@ CFG
       -N -R "127.0.0.1:$PORT:127.0.0.1:$SPORT" "$PCR_USER_TUNNEL@$PCR_PUBLIC_HOST" > "$D/tunnel.log" 2>&1 &
   echo $! > "$D/tunnel.pid"
   RID=$(python3 $BASE/bin/rdproto.py register "$PCR_RD_HOST:$PCR_RD_PORT" | awk '{print $2}')
+  echo "$RID" > "$D/rid"                                                        # v2.2.1: `down` برمی‌دارد‌اش از پایگاهِ hbbs (شناسهٔ ساختگیِ pcrt… برای همیشه نماند)
   HK=$(cut -d' ' -f1,2 "$D/hostkey.pub")
   printf '{"name":"demo-pc","host_key":"%s","rd_id":"%s","rd_password":"DemoPass12345","rd_version":"1.5.3"}' "$HK" "$RID" | ssh "${O[@]}" "$PCR_USER_ENROLL@$PCR_PUBLIC_HOST" gui > /dev/null
   nohup bash -c "while true; do python3 $BASE/bin/rdproto.py register $PCR_RD_HOST:$PCR_RD_PORT $RID >/dev/null 2>&1; sleep 15; done" > /dev/null 2>&1 &
@@ -62,6 +63,9 @@ CFG
 down)
   for f in tunnel rdloop sshd; do [ -f "$D/$f.pid" ] && kill "$(cat "$D/$f.pid")" 2>/dev/null; done
   $PC remove demo-pc 2>/dev/null; rm -f "$SBX/controller.bat"
+  if [ -s "$D/rid" ]; then                                                       # v2.2.1: شناسهٔ ساختگیِ RustDesk ِ این stand-in را از پایگاهِ hbbs بردار (بعد از remove: دیگر شناسهٔ هیچ کامپیوتری نیست)
+    python3 -c "import sys; sys.path.insert(0, '$BASE/bin'); import pcrlib as L; L.rd_forget_test_ids([open('$D/rid').read().strip()])" 2>/dev/null
+  fi
   for c in $(ls "$BASE/ctl" 2>/dev/null | sed 's/\.json$//'); do $PC ctl-remove "$c" --no-push >/dev/null 2>&1; done
   rm -rf "$D"                                                                  # پوشهٔ ساختگیِ خودِ این اسکریپت (کلیدها، کانفیگ‌ها)
   echo "stand-in removed"

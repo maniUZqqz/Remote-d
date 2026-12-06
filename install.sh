@@ -180,4 +180,19 @@ install -d -m 700 "$B/nodes" "$B/invites" "$B/out" "$B/ctl" "$B/logs"
 # the key lines of the owner's controllers (pcctl authorized_keys) are rebuilt from ctl/*.json: an install made before v2.2 has lines without the
 # client address (the controller's last IP, used to open the fixed-IP firewall of the computers for the owner's PC) and without the fixed-IP permitopen
 ( cd "$B/bin" && python3 -c "import pcrlib; pcrlib.sync_ctl_keys()" ) || echo "WARNING: could not refresh the controller key lines" >&2
+# v2.2.1: (۱) یک نسخهٔ تاریخ‌دارِ سه فایلِ کلید (فقط root؛ خط‌ها کلیدِ عمومی و فرمان‌اند، ولی با آن می‌شود یک ویرایشِ اشتباه را برگرداند)؛
+#         (۲) خط‌های دعوت/کانالِ کامپیوترِ «قالبِ قدیمی» (۱۱/۱۶: بدونِ IP ِ مبدأ ⇒ ping بی client_ip و probe رد) به قالبِ فعلی می‌روند — همان کلید، همان شناسه، همان اعتبار
+#         (pcrlib.upgrade_invite_lines؛ پشتیبانِ .bak کنارِ فایل)؛ (۳) بازماندهٔ آزمون‌ها پاک می‌شود: شناسه‌های ساختگیِ pcrt… در پایگاهِ hbbs و /tmp/pcr-wau-* (pc tidy)
+if [ "$SANDBOX" != 1 ]; then
+  K=/root/backups/pc-remote-keys-$(date +%Y%m%d-%H%M%S); mkdir -p "$K"; chmod 700 "$K"
+  for u in "$U_TUN" "$U_ENR" "$U_CTL"; do [ -f "/var/lib/$u/.ssh/authorized_keys" ] && cp -p "/var/lib/$u/.ssh/authorized_keys" "$K/$u.authorized_keys" || true; done
+  echo "key files copied to $K"
+fi
+( cd "$B/bin" && python3 -c "
+import pcrlib
+done = pcrlib.upgrade_invite_lines()
+print('invitation key lines brought to the current format: %s' % (', '.join(n for _k, n in done) or 'none needed'))
+r = pcrlib.tidy_test_leftovers()
+print('test leftovers removed: %d synthetic RustDesk id(s), %d /tmp/pcr-wau-* folder(s)' % (r['rd_ids'], r['tmp_dirs']))
+" ) || echo "WARNING: could not upgrade the invitation key lines / remove the test leftovers (pc keys-upgrade, pc tidy)" >&2
 echo "PC Remote ready: pc invite  (a setup file for the computers),  pc invite-ctl  (the controller for the owner's PC)"
