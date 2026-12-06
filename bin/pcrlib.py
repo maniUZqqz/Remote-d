@@ -188,6 +188,38 @@ def slug(computer):
     return s or "pc"
 
 
+def tunnel_ports_taken(lines):
+    """مجموعهٔ پورت‌هایی که خط‌های کلیدِ کاربرِ تونل با `permitlisten` گرفته‌اند — از **هر** خطی، نه فقط کامپیوترهای ثبت‌شده
+    (مثلاً تونلِ پشتیبانِ خودِ مالک با برچسبِ `gpu-fallback:…` که هیچ رکوردی در nodes/ ندارد). `lines` = خط‌های authorized_keys ِ کاربرِ تونل."""
+    return {int(m) for ln in lines for m in re.findall(r'permitlisten="(?:[^"]*:)?(\d+)"', ln)}
+
+
+def port_busy(port):
+    """True اگر چیزی همین الان روی 127.0.0.1:port گوش می‌دهد (مثلاً نشستِ زندهٔ یک تونل). با bind سنجیده می‌شود: چیزی نمی‌فرستد و نمی‌گیرد."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", int(port)))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def alloc_tunnel_port(lines, node_ports, busy=None):
+    """پورتِ تونلِ یک کامپیوترِ تازه: اولین پورتِ بعد از PORT_BASE که نه پورتِ یک کامپیوترِ ثبت‌شده (`node_ports`) باشد، نه پورتِ هیچ خطِ
+    کلیدِ دیگرِ کاربرِ تونل (`lines`؛ `tunnel_ports_taken`)، و نه پورتی که الان کسی رویش گوش می‌دهد (`busy`، پیش‌فرض `port_busy`).
+    (v2.2: بدونِ این، کامپیوترِ تازه پورتِ تونلِ پشتیبانِ مالک را می‌گرفت و خطِ کلیدِ او را پاک می‌کرد.)"""
+    busy = busy or port_busy
+    used = {int(p) for p in node_ports if p} | tunnel_ports_taken(lines)
+    port = PORT_BASE + 1
+    while port in used or busy(port):
+        port += 1
+        if port > 65000:
+            raise RuntimeError("no free tunnel port")
+    return port
+
+
 # ---------------------------------------------------------------- کامپیوترها (nodes/) --------------------------------------
 def nodes():
     """همهٔ کامپیوترهای ثبت‌شده (فهرستِ dict، به ترتیبِ نام)."""

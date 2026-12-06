@@ -31,6 +31,7 @@ pj() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }       
 # پاک‌سازیِ پایانیِ آزمون (روی هر خروج): تونلِ ساختگی، sshd ِ ساختگی و حلقهٔ نبضِ RustDesk را می‌بندد.
 # مهم: باید پیش از پاک‌کردنِ پوشهٔ $T اجرا شود (pid ِ sshd در $T/sshd.pid است)؛ وگرنه sshd ِ ساختگی روی ۲۲۹۹ می‌ماند و اجرای بعدی می‌شکند
 cleanup() {
+  foreign_drop
   [ -n "$SILENT" ] && kill "$SILENT" 2>/dev/null
   [ -n "$STK" ] && kill "$STK" 2>/dev/null
   [ -n "$KA" ] && kill "$KA" 2>/dev/null
@@ -39,6 +40,18 @@ cleanup() {
   wait 2>/dev/null
 }
 trap cleanup EXIT
+# خطِ آزمایشیِ «کلیدِ بیگانه» در کلیدهای کاربرِ تونل (بخشِ ۴) را برمی‌دارد — فقط همان خط (برچسبِ selftest-foreign:keep)؛ در هر خروجی از cleanup صدا زده می‌شود
+foreign_drop() {
+  python3 - "$PCBIN" <<'PYEOF' 2>/dev/null
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+lines = L.read_lines(L.TUNNEL_KEYS)
+keep = [ln for ln in lines if not ln.rstrip().endswith("selftest-foreign:keep")]
+if len(keep) != len(lines):
+    L.write_lines(L.TUNNEL_KEYS, keep, owner=L.TUNNEL_USER)
+PYEOF
+}
 # حلقهٔ نبض: شناسهٔ ساختگیِ $RID را هر ۸ ثانیه در hbbs دوباره ثبت می‌کند (مثلِ کلاینتِ واقعی) تا «آنلاین» بماند
 rd_keepalive() { while :; do python3 "$RDPROTO" register "$RDH:$RDP" "$RID" >/dev/null 2>&1; sleep 8; done; }
 tunnel_up() {                                                                       # تونلِ ساختگی: -R روی پورتِ کامپیوتر
@@ -117,10 +130,25 @@ fi
 HKLINE="$(cut -d' ' -f1,2 "$T/hostkey.pub")"
 
 echo "=== 4. enrol + tunnel"
+# v2.2 (found on the first live integration): a tunnel key line that belongs to NO registered computer (the owner's own fallback tunnel, label «gpu-fallback:…»)
+# holds a port. Enrolment must neither hand that port to the new computer nor drop that line. A throw-away foreign line holds the port the allocator would pick next.
+ssh-keygen -q -t ed25519 -N "" -f "$T/foreign_key" -C selftest-foreign
+FPORT=$(cd "$(dirname "$PCBIN")" && python3 -c "import pcrlib as L; print(L.alloc_tunnel_port(L.read_lines(L.TUNNEL_KEYS), {n.get('port') for n in L.nodes()}))")
+python3 - "$PCBIN" "$FPORT" "$(cut -d' ' -f1,2 "$T/foreign_key.pub")" <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+lines = L.read_lines(L.TUNNEL_KEYS)
+lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%s" %s selftest-foreign:keep' % (sys.argv[2], sys.argv[3]))
+L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
+PYEOF
 reply=$(python3 -c 'import json,sys; print(json.dumps({"computer": "PCR-SELFTEST", "user": "root", "windows": "test", "tunnel_pubkey": open(sys.argv[1]+"/tunnel_key.pub").read().strip(), "host_key": open(sys.argv[1]+"/hostkey.pub").read().strip()}))' "$T" \
   | ssh "${O[@]}" "$U_ENR@$HOST" enroll)
 has "enroll ok" "$reply" '"ok": true'
 PORT=$(echo "$reply" | pj 'd["port"]')
+[ -n "$FPORT" ] && [ "$PORT" != "$FPORT" ] && ok "enroll: the port held by a foreign tunnel key line ($FPORT) is never handed to a new computer (got $PORT)" || bad "enroll took the port of a foreign key line" "(foreign $FPORT, got $PORT)"
+grep -q 'selftest-foreign:keep$' "/var/lib/$U_TUN/.ssh/authorized_keys" && ok "enroll: a tunnel key line that belongs to no registered computer (the owner's own fallback tunnel) is not dropped" || bad "enroll dropped a foreign tunnel key line" ""
+foreign_drop
 has "the reply carries the RustDesk server key" "$reply" '"rd_key": "'
 has "the reply carries the pinned client name" "$reply" "$(sed -n 's/^RD_CLIENT_EXE=//p' "$HERE/bin/pins.env")"
 has "the reply carries the controller key list" "$reply" '"ctl_pubkeys": ['
@@ -565,6 +593,24 @@ assert not L.want_agent_update(node(au={"to": V, "ok": True, "pushes": 3, "ts": 
 assert L.want_agent_update(node(au={"to": "1.0.0", "ok": False, "attempts": 4, "ts": now}))[0], "an old record of another version does not block"
 open(os.path.join(b, "out", "no-auto-update"), "w").close()
 assert not L.want_agent_update(node())[0], "out/no-auto-update"
+PYEOF
+
+# ---- the tunnel-port allocator (pure): skips the registered computers, every other key line's port and a port something listens on
+python3 - "$PCBIN" <<'PYEOF' && ok "pcrlib.alloc_tunnel_port: skips registered computers' ports, ports of foreign key lines (the owner's fallback tunnel) and busy ports" || bad "alloc_tunnel_port" ""
+import os, socket, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import pcrlib as L
+b = L.PORT_BASE
+lines = ['restrict,port-forwarding,permitlisten="127.0.0.1:%d" ssh-ed25519 AAAA gpu-fallback:x' % (b + 3), 'restrict,port-forwarding,permitlisten="127.0.0.1:%d" ssh-ed25519 BBBB pc:y' % (b + 1)]
+assert L.tunnel_ports_taken(lines) == {b + 1, b + 3}, L.tunnel_ports_taken(lines)
+assert L.tunnel_ports_taken(['permitlisten="%d" ssh-ed25519 C z' % (b + 9)]) == {b + 9}, "the short permitlisten form"
+assert L.alloc_tunnel_port([], set(), busy=lambda p: False) == b + 1
+assert L.alloc_tunnel_port(lines, {b + 2}, busy=lambda p: False) == b + 4, "registered computer b+2, foreign key lines b+1 b+3"
+assert L.alloc_tunnel_port(lines, {b + 2}, busy=lambda p: p == b + 4) == b + 5, "a port something listens on"
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); p = s.getsockname()[1]
+assert L.port_busy(p), "a listening port is busy"
+s.close()
+assert not L.port_busy(p), "a free port is not busy"
 PYEOF
 
 # ---- offline wording, atomic writes and the temp-file sweep

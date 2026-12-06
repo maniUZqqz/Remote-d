@@ -131,17 +131,17 @@ def enroll(client_ip):
                  "administrator first runs:  pc remove %s" % (name, name))
         existed = bool(node.get("host_key"))
         port = node.get("port")
+        old_lines = L.read_lines(L.TUNNEL_KEYS)
         if not port:
-            used = {n.get("port") for n in L.nodes()}
-            port = L.PORT_BASE + 1
-            while port in used:
-                port += 1
+            # پورتِ تازه: نه پورتِ کامپیوترِ دیگر، نه پورتی که یک خطِ کلیدِ دیگرِ تونل (مثلاً تونلِ پشتیبانِ خودِ مالک) گرفته، نه پورتِ در حالِ گوش‌دادن
+            port = L.alloc_tunnel_port(old_lines, {n.get("port") for n in L.nodes()})
         # ثبتِ دوباره روی کامپیوترِ ثبت‌شده (نصبِ دوباره بعد از `remove` روی خودِ کامپیوتر، یا ثبتِ دستیِ قبلی با همان کلیدِ میزبان): خطِ قدیمیِ تونلِ
         # همین کامپیوتر — چه با برچسبِ « pc:NAME» چه (ثبتِ دستی) فقط با permitlisten ِ همین پورت — پاک می‌شود و یک خطِ تازه جایش می‌آید؛ هرگز دو خط نمی‌ماند
         marker = " pc:%s" % name
         want = 'permitlisten="127.0.0.1:%d"' % port
-        old_lines = L.read_lines(L.TUNNEL_KEYS)
-        dropped = [ln for ln in old_lines if ln.rstrip().endswith(marker) or want in ln]
+        # فقط خطِ «همین کامپیوتر» پاک می‌شود: برچسبِ pc:NAME، یا (ثبتِ دستیِ بی‌برچسب) permitlisten ِ پورتِ خودش — آن هم فقط اگر رکوردِ این کامپیوتر از
+        # قبل بود؛ برای کامپیوترِ تازه پورتی که خطِ دیگری دارد اصلاً داده نمی‌شود، و آن خط هرگز دست نمی‌خورد
+        dropped = [ln for ln in old_lines if ln.rstrip().endswith(marker) or (existed and want in ln)]
         lines = [ln for ln in old_lines if ln not in dropped]
         lines.append('restrict,port-forwarding,permitlisten="127.0.0.1:%d" %s %s%s' % (port, tunnel.group(1), tunnel.group(2), marker))
         L.write_lines(L.TUNNEL_KEYS, lines, owner=L.TUNNEL_USER)
