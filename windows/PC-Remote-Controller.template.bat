@@ -14,7 +14,7 @@ rem      "fix it" repairs what can be repaired from afar
 rem  Every problem is explained in Persian with a code, what to do, what to install and a "fix it" button. Log: %LOCALAPPDATA%\PCRemoteController\logs
 rem  State: %LOCALAPPDATA%\PCRemoteController (the computer list is stored encrypted for this Windows user, DPAPI). Remove: delete that folder.
 rem  Options: (none) = window | setup | list | screen NAME | run NAME COMMAND | put NAME LOCAL REMOTE | get NAME REMOTE LOCAL | diagnose [NAME]
-rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun [put|get|run|screen NAME ...: prints the exact command lines, runs nothing] | shot FILE.png (v2.2.1: the picture is drawn in memory - no window appears on screen)
+rem           | doctor NAME [--fix] | rdsetup | selftest [NAME] | dryrun [put|get|run|screen NAME ...: prints the exact command lines, runs nothing] | shot FILE.png (v2.2.2: the picture is drawn in memory and NO window ever appears - not even for a missing FILE or a failing step: those are console text + exit code 2/1)
 rem  (a path with spaces goes in double quotes:  put NAME "C:\my files\a.txt" "C:/Users/me/My Documents/a.txt")
 rem ======================================================================================================
 setlocal
@@ -90,10 +90,14 @@ function Raw-After($s, $n) {
 
 $Tokens = @(Split-Args "$env:PCR_ARGS")
 $DryRun = ($Tokens -contains 'dryrun')
-$NoGui = (($Tokens -contains 'nogui') -or ($env:PCR_NOGUI -eq '1'))        # «nogui»: هیچ پنجره/ترمینال/RustDesk ِ گرافیکی باز نمی‌شود (آزمونِ بی‌مزاحمت)؛ فقط متن چاپ می‌شود
 $Cmd = $Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' } | Select-Object -First 1
+# v2.2.2 (قانونِ مالک: روی صفحهٔ او پنجرهٔ آزمون نه): `shot` هرگز و در هیچ مسیری پنجره نشان نمی‌دهد. $ShotMode آن را می‌شناسد و $NoGui را روشن می‌کند؛ پس
+# Can-Ask / Show-FaDialog / Show-Or-Shoot / Decide-Action / Open-Terminal / Act-Screen همه «بی‌پنجره» رفتار می‌کنند و خطا فقط روی کنسول و در کدِ خروج می‌آید.
+$ShotMode = ($Cmd -eq 'shot')
+$ShotFile = $(if ($ShotMode) { [string]($Tokens | Where-Object { $_ -ne 'dryrun' -and $_ -ne 'nogui' } | Select-Object -Skip 1 -First 1) } else { '' })      # نامِ فایلِ PNG بعد از shot ('' = داده نشده)
+$NoGui = (($Tokens -contains 'nogui') -or ($env:PCR_NOGUI -eq '1') -or $ShotMode)        # «nogui»: هیچ پنجره/ترمینال/RustDesk ِ گرافیکی باز نمی‌شود (آزمونِ بی‌مزاحمت)؛ فقط متن چاپ می‌شود. shot همیشه nogui است (عکس در حافظه کشیده می‌شود)
 # حالت‌های خطِ فرمان پنجره باز نمی‌کنند (فقط متن)؛ پنجره فقط در حالتِ بدونِ آرگومان هست (shot هم فقط در حافظه می‌کشد و هیچ پنجره‌ای نشان نمی‌دهد)
-$Silent = ($Cmd -in @('setup', 'list', 'screen', 'run', 'put', 'get', 'diagnose', 'doctor', 'rdsetup', 'selftest'))
+$Silent = ($Cmd -in @('setup', 'list', 'screen', 'run', 'put', 'get', 'diagnose', 'doctor', 'rdsetup', 'selftest', 'shot'))
 
 @@COMMON_PS@@
 
@@ -896,7 +900,10 @@ function Render-FormShot($f, $path) {
 
 # پنجرهٔ اصلی: فهرستِ کامپیوترها (وضعیت، از کی، سلامت، آخرین خطا) و دکمه‌های تصویر / خط فرمان / انتقال فایل / فرمانِ تکی / RDP / عیب‌یابی / تازه‌سازی.
 # با $shotPath فقط عکسِ پنجره را در PNG می‌گذارد — بی‌آنکه پنجره‌ای دیده شود (Render-FormShot؛ v2.2.1: پیش‌تر Show ِ دیدنی بود).
+# v2.2.2: در حالتِ shot ($ShotMode) بدونِ مسیرِ فایل «خطا» است (کدِ خروج ۲، فقط متنِ کنسول)، نه پنجرهٔ اصلی با ShowDialog؛ پس در حالتِ shot هیچ مسیری به Show/ShowDialog نمی‌رسد.
+# ورودی: مسیرِ PNG یا $null (پنجرهٔ تعاملی، فقط وقتی shot نیست). خروجی: کدِ خروج. اثرِ جانبی: نوشتنِ PNG؛ در حالتِ تعاملی یک پنجره.
 function Show-Main($shotPath) {
+    if ($ShotMode -and -not $shotPath) { Say 'shot: نامِ فایلِ PNG داده نشده؛ هیچ پنجره‌ای باز نمی‌شود. مثال:  PC-Remote-Controller.bat shot C:\temp\main.png'; return 2 }
     Ensure-WinForms
     $fg = [Drawing.Color]::FromArgb(230, 232, 238)
     $muted = [Drawing.Color]::FromArgb(154, 160, 166)
@@ -952,6 +959,7 @@ function Show-Main($shotPath) {
         $on = @($script:Computers | Where-Object { Is-Online $_ }).Count
         $sub.Text = ('سرور: ' + $HostName + '  ·  ' + @($script:Computers).Count + ' کامپیوتر، ' + $on + ' روشن  ·  ' + (Get-Date).ToString('HH:mm:ss') + $(if ($script:Offline) { '  ·  ⚠ سرور در دسترس نیست؛ فهرستِ آخرین بار' } else { '' }))
     }
+    if ($shotPath) { $script:RdTried = $true }          # v2.2.2: برای فقط یک عکس، کلاینتِ RustDesk دانلود نمی‌شود (مثلِ First-Run-Client که shot را کنار می‌گذارد)
     $refresh = {
         $msg.Text = 'در حال گرفتنِ فهرست از سرور ...'; $f.Refresh()
         $script:Errors.Clear()
@@ -1000,8 +1008,7 @@ function Show-Main($shotPath) {
 
     & $refresh
     if ($shotPath) {
-        Render-FormShot $f $shotPath
-        $f.Dispose()
+        try { Render-FormShot $f $shotPath } finally { $f.Dispose() }          # v2.2.2: شکستِ نوشتنِ PNG ⇒ استثنا ⇒ خطای کنسول + کدِ ۱ (هرگز پنجره)؛ فرم در هر حال آزاد می‌شود
         Say ('screenshot: ' + $shotPath)
         return 0
     }
@@ -1179,6 +1186,10 @@ function Dry-Actions {
 # --- نقطهٔ ورود: پوشهٔ داده و لاگ، ابزارها، کلید، known_hosts، ثبت؛ سپس بر اساسِ آرگومان: dryrun / setup / selftest / shot / حالتِ خطِ فرمان / پنجره. خطا ⇒ پیامِ فارسی (کد) + کدِ ۱
 $code = 0
 try {
+    if ($ShotMode -and -not $DryRun) {
+        # v2.2.2: shot فقط با «نامِ فایلِ .png» (پیش از هر کارِ دیگر: نه پوشهٔ داده، نه ثبت). نبودِ نام یا پسوندِ غلط = خطای کاربرد؛ کدِ خروج ۲ و فقط متنِ کنسول، هرگز پنجره.
+        if (-not $ShotFile -or -not $ShotFile.ToLower().EndsWith('.png')) { Say ('shot: ' + $(if ($ShotFile) { 'پسوندِ فایل باید .png باشد: ' + $ShotFile } else { 'نامِ فایلِ PNG داده نشده' }) + '؛ هیچ پنجره‌ای باز نمی‌شود. مثال:  PC-Remote-Controller.bat shot C:\temp\main.png'); exit 2 }
+    }
     Guard 'data folder' 'PCR-E113' { Ensure-Home }
     Guard 'tools' 'PCR-E101' { Ensure-Tools }
     Guard 'key' 'PCR-E102' { Ensure-Key }
@@ -1189,8 +1200,8 @@ try {
     elseif ($DryRun) { if (-not $NoGui) { Ensure-WinForms }; $code = Dry-Actions }
     elseif ($Cmd -eq 'setup') { $code = Setup-Controller }
     elseif ($Cmd -eq 'selftest') { $code = Self-Test ($Tokens | Select-Object -Skip 1 -First 1) }
-    elseif ($Cmd -eq 'shot' -and -not $NoGui) { $code = Show-Main ($Tokens | Select-Object -Skip 1 -First 1) }
-    elseif ($NoGui -and (-not $Cmd -or $Cmd -eq 'shot')) { $code = Cli-Mode 'list' @() }          # nogui: به‌جای پنجره، فهرستِ متنی
+    elseif ($ShotMode) { $code = Show-Main $ShotFile }          # v2.2.2: shot همیشه همین شاخه است (NoGui روشن است)؛ Show-Main با مسیر فقط در حافظه می‌کشد
+    elseif ($NoGui -and -not $Cmd) { $code = Cli-Mode 'list' @() }          # nogui: به‌جای پنجره، فهرستِ متنی
     elseif ($Cmd -in @('list', 'screen', 'run', 'put', 'get', 'diagnose', 'doctor', 'rdsetup')) { $code = Cli-Mode $Cmd @($Tokens | Select-Object -Skip 1) }
     else { $code = Show-Main $null }
 } catch {

@@ -6,6 +6,7 @@
   register HOST[:PORT] [ID]       یک «دستگاهِ ساختگی» را در hbbs ثبت می‌کند (UDP: RegisterPeer + RegisterPk) و می‌گوید ثبت شد یا نه
   relay    HOST[:PORT] [KEY]      دو اتصال به hbbr می‌زند با یک uuid و می‌سنجد بایت‌ها از هر طرف به طرفِ دیگر می‌رسد
   doctor   HOST [PORT] [RELAY] [KEY]   هر سه را پشتِ هم می‌زند و یک گزارشِ خوانا می‌دهد (کدِ خروج ۰ = همه سالم)
+           (v2.2.2) همتای ساختگیِ doctor بعد از ری‌استارتِ hbbs با «مکث + ثبتِ دوباره» (online_settled) آنلاین می‌شود؛ FAIL ِ گذرا نمی‌دهد
 
 چرا لازم است: RustDesk خودش ابزارِ «ببین دستگاه آنلاین است؟» برای خطِ فرمان ندارد؛ `pc list` و آزمونِ سرور به این نیاز دارند.
 هیچ چیزی را روی دیسک نمی‌نویسد و هیچ رازی نمی‌خواهد (OnlineRequest بدونِ کلید جواب می‌دهد؛ register/relay فقط برای آزمون‌اند).
@@ -26,6 +27,8 @@ import uuid as _uuid
 DEFAULT_PORT = 21116
 DEFAULT_RELAY = 21117
 DOCTOR_ID = "pcrdoctor"                       # شناسهٔ ساختگیِ ثابتِ آزمونِ سلامت (doctor)
+SETTLE_TRIES = 4                              # (v2.2.2) حداکثرِ دفعاتِ پرسشِ «آنلاین است؟» برای شناسهٔ تازه‌ثبت‌شده
+SETTLE_GAP = 0.6                              # (v2.2.2) ثانیه‌ٔ مکث بینِ دو پرسش (و پیش از ثبتِ دوباره)
 
 
 # ---------------------------------------------------------------- protobuf (فقط آنچه لازم است) ----------------------------
@@ -184,6 +187,8 @@ def register(host, port, rid=None, timeout=5):
         return result == 0, "RegisterPkResponse result=%d" % result, rid
     except socket.timeout:
         return False, "timeout (UDP %d blocked, or hbbs is down)" % port, rid
+    except OSError as e:                             # (v2.2.2) مثلاً «ICMP: پورت بسته» روی ویندوز؛ شکستِ روشن، نه traceback
+        return False, "UDP %d: %s" % (port, e), rid
     finally:
         s.close()
 
@@ -225,19 +230,44 @@ def tcp_open(host, port, timeout=4):
         return False
 
 
+def online_settled(host, port, rid, tries=SETTLE_TRIES, gap=SETTLE_GAP, ask=None, reg=None, sleep=None):
+    """(v2.2.2) «آیا شناسهٔ تازه‌ثبت‌شده آنلاین است؟» با «مکث و تلاشِ دوباره» تا یک همتای تازه‌ساخته شکستِ دروغین نشود.
+    دلیل (روی hbbs 1.1.16 دیده و بازتولید شد): بعد از ری‌استارتِ hbbs، شناسه‌ای که از پیش در پایگاه هست با «ثبتِ اول» (RegisterPeer ← RegisterPk) OK می‌شود ولی هنوز
+    «آنلاین» به حساب نمی‌آید (ممکن است چند ثانیه هم نیاید)؛ با «ثبتِ دومِ» RegisterPeer آنلاین می‌شود (کلاینتِ واقعی هم هر چند ثانیه دوباره ثبت می‌کند). پس اگر
+    پاسخ «آنلاین نیست» بود، کمی صبر می‌کنیم، دوباره ثبت می‌کنیم و دوباره می‌پرسیم (تا tries بار). «nobody-<id>» باید همیشه آفلاین بماند (شاهدِ درستیِ پرسش).
+    ورودی: نشانی/پورتِ hbbs، شناسه؛ (برای آزمون) ask/reg/sleep جایگزینِ online/register/time.sleep. خروجی: (ok, حالت‌ها، شمارِ پرسش‌ها).
+    خطای شبکه در پرسش همان لحظه به فراخوان می‌رسد (شکستِ واقعی است، نه تأخیرِ ثبت). اثرِ جانبی: فقط ثبتِ دوبارهٔ همان شناسهٔ ساختگی."""
+    ask = ask or online
+    reg = reg or register
+    sleep = sleep or time.sleep
+    st = {}
+    for attempt in range(1, max(1, tries) + 1):
+        st = ask(host, port, [rid, "nobody-" + rid])
+        if st.get(rid) is True and st.get("nobody-" + rid) is False:
+            return True, st, attempt
+        if attempt < tries:
+            sleep(gap)
+            reg(host, port, rid)
+    return False, st, max(1, tries)
+
+
 def doctor(host, port=DEFAULT_PORT, relay=DEFAULT_RELAY, key=""):
-    """همهٔ آزمون‌ها پشتِ هم؛ برمی‌گرداند فهرستِ (نام، ok, شرح). NAT-test پورتِ hbbs منهای یک است."""
+    """همهٔ آزمون‌ها پشتِ هم؛ برمی‌گرداند فهرستِ (نام، ok, شرح). NAT-test پورتِ hbbs منهای یک است.
+    (v2.2.2) «online request» با online_settled: همتای ساختگیِ تازه‌ثبت‌شده را بعد از ری‌استارتِ hbbs شکست نمی‌شمارد؛ شرح می‌گوید اگر چند تلاش لازم شد."""
     rows = [("tcp %d (NAT test)" % (port - 1), tcp_open(host, port - 1), ""),
             ("tcp %d (hbbs)" % port, tcp_open(host, port), ""),
             ("tcp %d (hbbr relay)" % relay, tcp_open(host, relay), "")]
     ok, why, rid = register(host, port, DOCTOR_ID)           # همیشه همان شناسهٔ ساختگی: `pc rd` پایگاهِ hbbs را پر نمی‌کند
     rows.append(("udp %d register" % port, ok, why))
     try:
-        st = online(host, port, [rid, "nobody-" + rid])
-        rows.append(("online request", st.get(rid) is True and st.get("nobody-" + rid) is False, str(st)))
+        good, st, n = online_settled(host, port, rid)
+        rows.append(("online request", good, str(st) + ("" if n == 1 else " (needed %d tries: hbbs counts a fresh peer online only after a second registration)" % n)))
     except (OSError, ValueError, ConnectionError) as e:
         rows.append(("online request", False, str(e)))
-    ok, why = relay_pair(host, relay, key)
+    try:
+        ok, why = relay_pair(host, relay, key)
+    except OSError as e:                             # (v2.2.2) hbbr پایین است ⇒ ردیفِ FAIL، نه traceback (پیش‌تر create_connection بیرونِ try بود)
+        ok, why = False, "relay connect failed: %s" % e
     rows.append(("relay pairing", ok, why))
     return rows
 

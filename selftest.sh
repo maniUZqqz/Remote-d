@@ -1,9 +1,10 @@
 #!/bin/bash
-# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۲.۱). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
+# PC Remote - آزمونِ سرتاسریِ سمتِ سرور (نسخهٔ ۲.۲.۲). روی سرورِ واقعی: bash selftest.sh   — روی جعبهٔ آزمایش: bash tests/sandbox.sh test
 # یک «کامپیوترِ ساختگی» (یک sshd ِ موقت روی 127.0.0.1:2299 با tests/fakeps.sh) و یک «کنترلرِ ساختگی» می‌سازد و می‌آزماید:
 #   وضعیتِ سرورِ RustDesk ← دعوت ← ثبت ← تونل ← pc list/run ← RustDesk (ثبتِ شناسه، آنلاین بودن) ← حالتِ IP ثابت (مستقیم و بازگشت
 #   به تونل) ← کنترلر (ثبت، list، پرش از سرور، محدودیت‌ها) ← «کانالِ کامپیوتر» (گزارشِ سلامت، لاگ، پروب، ping؛ بعد از ابطالِ دعوت هم)
 #   ← بخشِ ۷c (v2.2): ثبتِ دوباره، فایل‌های عامل، تونلِ گیرکرده، به‌روزرسانیِ خودکارِ عامل، «از کی آفلاین»، نوشتنِ اتمی
+#   ← بخشِ ۷e (v2.2.2): `pc rd` برای همتای ساختگیِ doctor مکث و ثبتِ دوباره دارد (tests/rd-settle.py؛ hbbs/hbbr ِ ساختگی + hbbs ِ واقعیِ آزمایشی)
 #   ← بخشِ ۷d (v2.2.1): کلیدها از «چک‌اوتِ دوم» (هیچ خطِ زنده‌ای نمی‌رود)، تکرارِ بنرِ `check`، ارتقای دعوتِ قالب‌قدیمی؛ و در پایان پاک‌سازیِ پوشه‌های pcr-wau-* و شناسهٔ ساختگیِ RustDesk
 #   ← تشخیصِ فارسی (pc doctor)، pc-watch، فهرستِ خطاها ← ردِّ درخواست‌های نابجا (کلیدهای دعوت/تونل، کلیدِ میزبانِ جعلی) ← پاک‌سازی.
 # با متغیرهای PCR_* همان کد روی جعبهٔ آزمایش می‌دود (کاربران/پورت‌ها/پوشه‌های دیگر). کدِ خروج ۰ = همه درست.
@@ -733,6 +734,13 @@ if [ -x "$HERE/tests/invite-upgrade.sh" ]; then
   PASS=$((PASS+n)); FAIL=$((FAIL+f))
   [ "$f" = 0 ] && [ "$n" -ge 6 ] && ok "tests/invite-upgrade.sh: $n checks passed (an old-format invitation line still authenticates after the upgrade and now reports the client address)" || bad "tests/invite-upgrade.sh" "($n passed, $f failed)"
 fi
+
+echo "=== 7e. v2.2.2: pc rd - the synthetic doctor peer gets a short settle/retry after an hbbs restart (no transient FAIL)"
+out=$(python3 "$HERE/tests/rd-settle.py" "$RDH" 2>&1)
+echo "$out" | grep -E '^(FAIL|RESULT|NOTE|SKIP)' | head -20
+n=$(echo "$out" | grep -c '^PASS'); f=$(echo "$out" | grep -c '^FAIL')
+PASS=$((PASS+n)); FAIL=$((FAIL+f))
+[ "$f" = 0 ] && [ "$n" -ge 18 ] && ok "tests/rd-settle.py: $n checks passed (a just-restarted hbbs no longer gives a transient FAIL on the doctor peer: pause, register again, ask again)" || bad "tests/rd-settle.py" "($n passed, $f failed)"
 
 echo "=== 8. refusals"
 out=$(ssh "${O[@]}" "$U_ENR@$HOST" 'id; cat /etc/shadow'); has "invite key: any other request is refused" "$out" '"ok": false'

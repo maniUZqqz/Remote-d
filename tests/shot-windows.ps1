@@ -51,8 +51,9 @@ $src = Get-FunctionTexts $Controller $need
 
 # ---------------------------------------------------------------- ۱) ایستا ----------------------------------------------------------------
 $sm = $src['Show-Main']
-$ifs = $sm.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$shotPath' }, $true)
-T 'Show-Main has exactly one «if ($shotPath)» branch' ($ifs.Count -eq 1) ('found ' + $ifs.Count)
+# v2.2.2: Show-Main یک «if ($shotPath)» ِ دیگر هم دارد (دانلودِ RustDesk را برای عکس رد می‌کند)؛ شاخه‌ای که عکس می‌کشد همانی است که Render-FormShot دارد.
+$ifs = $sm.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$shotPath' -and $n.Clauses[0].Item2.Extent.Text.Contains('Render-FormShot') }, $true)
+T 'Show-Main has exactly one «if ($shotPath)» branch that renders the picture' ($ifs.Count -eq 1) ('found ' + $ifs.Count)
 if ($ifs.Count -eq 1) {
     $branch = $ifs[0].Clauses[0].Item2.Extent.Text
     T 'the shot branch renders with Render-FormShot' ($branch -match 'Render-FormShot\s+\$f\s+\$shotPath') $branch

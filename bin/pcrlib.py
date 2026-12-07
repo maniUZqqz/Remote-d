@@ -109,7 +109,7 @@ RD_CLIENT_VERSION = PINS.get("RD_CLIENT_VERSION", "")
 RD_CLIENT_PATH = os.path.join(WINDOWS_DIR, RD_CLIENT_EXE) if RD_CLIENT_EXE else ""
 OPENSSH_ZIP_URL = PINS.get("OPENSSH_ZIP_URL", "")                      # نشانیِ عمومیِ بستهٔ OpenSSH (کنترلر اگر ssh نداشت از آن می‌گیرد)
 AGENT_VERSION = PINS.get("AGENT_VERSION", "2.0.0")                    # نسخهٔ «عاملِ» روی کامپیوتر (agent.ps1)؛ قدیمی‌تر ⇒ PCR-E207
-PC_VERSION = PINS.get("PC_REMOTE_VERSION", "2.2.1")                    # نسخهٔ کلِ بسته (pc version)؛ جدا از نسخهٔ عامل
+PC_VERSION = PINS.get("PC_REMOTE_VERSION", "2.2.2")                    # نسخهٔ کلِ بسته (pc version)؛ جدا از نسخهٔ عامل
 NODE_PREFIX = "node:"                                                 # پیشوندِ هویتِ «کانالِ کامپیوتر» در خطِ authorized_keys ِ pcenroll
 
 KEY_RE = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/]{60,100}={0,2})(?: [^\r\n]{0,120})?$")
